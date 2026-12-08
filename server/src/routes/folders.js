@@ -1,0 +1,204 @@
+const express = require('express');
+const { v4: uuidv4 } = require('uuid');
+const { getDb } = require('../db');
+const { requireAuth } = require('../middleware/auth');
+
+const router = express.Router();
+router.use(requireAuth);
+
+router.get('/', async (req, res) => {
+  try {
+    const db = getDb();
+    const parentId = req.query.parentId ? String(req.query.parentId) : null;
+    const section = String(req.query.section || 'drive');
+    const search = String(req.query.search || '').trim().toLowerCase();
+
+    let sql;
+    let args;
+
+    if (section === 'trash') {
+      sql = 'SELECT * FROM folders WHERE user_id = ? AND is_trashed = 1 ORDER BY trashed_at DESC';
+      args = [req.user.id];
+    } else if (section === 'starred') {
+      sql = 'SELECT * FROM folders WHERE user_id = ? AND is_trashed = 0 AND is_starred = 1 ORDER BY name ASC';
+      args = [req.user.id];
+    } else if (section === 'shared' || section === 'imported') {
+      return res.json({ folders: [] });
+    } else if (search) {
+      sql = 'SELECT * FROM folders WHERE user_id = ? AND is_trashed = 0 AND LOWER(name) LIKE ? ORDER BY name ASC';
+      args = [req.user.id, `%${search}%`];
+    } else if (parentId) {
+      sql = 'SELECT * FROM folders WHERE user_id = ? AND is_trashed = 0 AND parent_id = ? ORDER BY name ASC';
+      args = [req.user.id, parentId];
+    } else {
+      sql = 'SELECT * FROM folders WHERE user_id = ? AND is_trashed = 0 AND parent_id IS NULL ORDER BY name ASC';
+      args = [req.user.id];
+    }
+
+    const result = await db.execute({ sql, args });
+    res.json({ folders: result.rows });
+  } catch (err) {
+    console.error('[Folders] List error:', err);
+    res.status(500).json({ error: 'Failed to load folders' });
+  }
+});
+
+router.get('/:id/breadcrumbs', async (req, res) => {
+  try {
+    const db = getDb();
+    const chain = [];
+    let currentId = req.params.id;
+    let guard = 0;
+
+    while (currentId && guard < 20) {
+      guard += 1;
+      const result = await db.execute({
+        sql: 'SELECT id, name, parent_id, color FROM folders WHERE id = ? AND user_id = ?',
+        args: [currentId, req.user.id],
+      });
+      const row = result.rows[0];
+      if (!row) break;
+      chain.unshift(row);
+      currentId = row.parent_id;
+    }
+
+    res.json({ breadcrumbs: chain });
+  } catch (err) {
+    console.error('[Folders] Breadcrumbs error:', err);
+    res.status(500).json({ error: 'Failed to load folder path' });
+  }
+});
+
+router.post('/', async (req, res) => {
+  try {
+    const name = String(req.body.name || '').trim();
+    const color = String(req.body.color || '#2563eb').trim();
+    const parentId = req.body.parentId ? String(req.body.parentId) : null;
+
+    if (!name) {
+      return res.status(400).json({ error: 'Folder name is required' });
+    }
+
+    const db = getDb();
+    if (parentId) {
+      const parentCheck = await db.execute({
+        sql: 'SELECT id FROM folders WHERE id = ? AND user_id = ?',
+        args: [parentId, req.user.id],
+      });
+      if (!parentCheck.rows[0]) {
+        return res.status(404).json({ error: 'Parent folder not found' });
+      }
+    }
+
+    const id = uuidv4();
+    const now = new Date().toISOString();
+    await db.execute({
+      sql: 'INSERT INTO folders (id, user_id, parent_id, name, color, is_starred, is_trashed, created_at) VALUES (?, ?, ?, ?, ?, 0, 0, ?)',
+      args: [id, req.user.id, parentId, name, color, now],
+    });
+
+    const created = await db.execute({ sql: 'SELECT * FROM folders WHERE id = ?', args: [id] });
+    res.status(201).json({ folder: created.rows[0] });
+  } catch (err) {
+    console.error('[Folders] Create error:', err);
+    res.status(500).json({ error: 'Failed to create folder' });
+  }
+});
+
+router.patch('/:id', async (req, res) => {
+  try {
+    const db = getDb();
+    const existing = await db.execute({
+      sql: 'SELECT * FROM folders WHERE id = ? AND user_id = ?',
+      args: [req.params.id, req.user.id],
+    });
+    const folder = existing.rows[0];
+    if (!folder) return res.status(404).json({ error: 'Folder not found' });
+
+    const updates = [];
+    const args = [];
+
+    if (req.body.name !== undefined) {
+      const clean = String(req.body.name).trim();
+      if (!clean) return res.status(400).json({ error: 'Folder name cannot be empty' });
+      updates.push('name = ?');
+      args.push(clean);
+    }
+    if (req.body.color !== undefined) {
+      updates.push('color = ?');
+      args.push(String(req.body.color));
+    }
+    if (req.body.is_starred !== undefined) {
+      updates.push('is_starred = ?');
+      args.push(req.body.is_starred ? 1 : 0);
+    }
+    if (req.body.is_trashed !== undefined) {
+      const trashed = req.body.is_trashed ? 1 : 0;
+      updates.push('is_trashed = ?, trashed_at = ?');
+      args.push(trashed, trashed ? new Date().toISOString() : null);
+    }
+    if (req.body.parent_id !== undefined) {
+      updates.push('parent_id = ?');
+      args.push(req.body.parent_id || null);
+    }
+
+    if (updates.length > 0) {
+      args.push(req.params.id, req.user.id);
+      await db.execute({
+        sql: `UPDATE folders SET ${updates.join(', ')} WHERE id = ? AND user_id = ?`,
+        args,
+      });
+    }
+
+    const updated = await db.execute({ sql: 'SELECT * FROM folders WHERE id = ?', args: [req.params.id] });
+    res.json({ folder: updated.rows[0] });
+  } catch (err) {
+    console.error('[Folders] Patch error:', err);
+    res.status(500).json({ error: 'Failed to update folder' });
+  }
+});
+
+router.post('/:id/restore', async (req, res) => {
+  try {
+    const db = getDb();
+    await db.execute({
+      sql: 'UPDATE folders SET is_trashed = 0, trashed_at = NULL WHERE id = ? AND user_id = ?',
+      args: [req.params.id, req.user.id],
+    });
+    const updated = await db.execute({ sql: 'SELECT * FROM folders WHERE id = ?', args: [req.params.id] });
+    res.json({ folder: updated.rows[0] });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to restore folder' });
+  }
+});
+
+router.delete('/:id', async (req, res) => {
+  try {
+    const db = getDb();
+    const existing = await db.execute({
+      sql: 'SELECT id FROM folders WHERE id = ? AND user_id = ?',
+      args: [req.params.id, req.user.id],
+    });
+    if (!existing.rows[0]) return res.status(404).json({ error: 'Folder not found' });
+
+    // Move files inside this folder to root trash or unlink folder_id
+    await db.execute({
+      sql: 'UPDATE files SET folder_id = NULL, is_trashed = 1, trashed_at = ? WHERE folder_id = ? AND user_id = ?',
+      args: [new Date().toISOString(), req.params.id, req.user.id],
+    });
+    await db.execute({
+      sql: 'UPDATE folders SET parent_id = NULL WHERE parent_id = ? AND user_id = ?',
+      args: [req.params.id, req.user.id],
+    });
+    await db.execute({
+      sql: 'DELETE FROM folders WHERE id = ? AND user_id = ?',
+      args: [req.params.id, req.user.id],
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('[Folders] Delete error:', err);
+    res.status(500).json({ error: 'Failed to delete folder' });
+  }
+});
+
+module.exports = router;

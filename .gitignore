@@ -1,0 +1,9 @@
+node_modules/
+.env
+*.db
+*.db-*
+client/dist/
+server/data/
+*.mp4
+.DS_Store
+/index.html

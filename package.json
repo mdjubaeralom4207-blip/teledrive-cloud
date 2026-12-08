@@ -1,0 +1,13 @@
+{
+  "name": "teledrive-cloud",
+  "version": "1.0.0",
+  "description": "TeleDrive Cloud — Unlimited Cloud Storage & 4K Streaming powered by Telegram MTProto",
+  "private": true,
+  "scripts": {
+    "install:all": "npm --prefix server install && npm --prefix client install",
+    "build": "npm --prefix client run build",
+    "start": "node server/src/index.js",
+    "dev:server": "npm --prefix server run dev",
+    "dev:client": "npm --prefix client run dev"
+  }
+}

@@ -1,0 +1,228 @@
+const express = require('express');
+const { getDb } = require('../db');
+const { requireAuth } = require('../middleware/auth');
+const {
+  hashPassword,
+  verifyPassword,
+  generateTotpSecret,
+  verifyTotp,
+  getOtpAuthUri,
+} = require('../crypto');
+const {
+  startPhoneAuth,
+  verifyPhoneCode,
+  verifyTwoFactorPassword,
+  disconnectUser,
+} = require('../telegram/manager');
+const { sanitizeUser } = require('./auth');
+
+const router = express.Router();
+router.use(requireAuth);
+
+router.patch('/profile', async (req, res) => {
+  try {
+    const fullName = String(req.body.fullName || '').trim();
+    const email = String(req.body.email || '').trim().toLowerCase();
+    if (!fullName) return res.status(400).json({ error: 'Full name cannot be empty' });
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ error: 'Invalid email address' });
+    }
+
+    const db = getDb();
+    if (email !== req.user.email.toLowerCase()) {
+      const conflict = await db.execute({
+        sql: 'SELECT id FROM users WHERE email = ? AND id != ?',
+        args: [email, req.user.id],
+      });
+      if (conflict.rows[0]) {
+        return res.status(409).json({ error: 'Email is already in use by another account' });
+      }
+    }
+
+    await db.execute({
+      sql: 'UPDATE users SET full_name = ?, email = ? WHERE id = ?',
+      args: [fullName, email, req.user.id],
+    });
+
+    const updated = await db.execute({ sql: 'SELECT * FROM users WHERE id = ?', args: [req.user.id] });
+    res.json({ ok: true, user: sanitizeUser(updated.rows[0]) });
+  } catch (err) {
+    console.error('[Account] Profile update error:', err);
+    res.status(500).json({ error: 'Failed to save profile' });
+  }
+});
+
+router.post('/password', async (req, res) => {
+  try {
+    const currentPassword = String(req.body.currentPassword || '');
+    const newPassword = String(req.body.newPassword || '');
+    if (newPassword.length < 8) {
+      return res.status(400).json({ error: 'New password must be at least 8 characters' });
+    }
+
+    const db = getDb();
+    const userRes = await db.execute({ sql: 'SELECT password_hash FROM users WHERE id = ?', args: [req.user.id] });
+    const row = userRes.rows[0];
+    if (!row || !(await verifyPassword(currentPassword, row.password_hash))) {
+      return res.status(401).json({ error: 'Current password is incorrect' });
+    }
+
+    const newHash = await hashPassword(newPassword);
+    await db.execute({ sql: 'UPDATE users SET password_hash = ? WHERE id = ?', args: [newHash, req.user.id] });
+    res.json({ ok: true });
+  } catch {
+    res.status(500).json({ error: 'Failed to change password' });
+  }
+});
+
+router.post('/2fa/setup', async (req, res) => {
+  try {
+    const secret = generateTotpSecret();
+    const db = getDb();
+    await db.execute({
+      sql: 'UPDATE users SET totp_secret = ? WHERE id = ?',
+      args: [secret, req.user.id],
+    });
+    const otpAuthUri = getOtpAuthUri(req.user.email, secret);
+    res.json({ secret, otpAuthUri });
+  } catch {
+    res.status(500).json({ error: 'Failed to generate 2FA secret' });
+  }
+});
+
+router.post('/2fa/enable', async (req, res) => {
+  try {
+    const code = String(req.body.code || '').trim();
+    const db = getDb();
+    const userRes = await db.execute({ sql: 'SELECT totp_secret FROM users WHERE id = ?', args: [req.user.id] });
+    const secret = userRes.rows[0]?.totp_secret;
+    if (!secret || !verifyTotp(code, secret)) {
+      return res.status(400).json({ error: 'Invalid 6-digit authenticator code' });
+    }
+    await db.execute({ sql: 'UPDATE users SET totp_enabled = 1 WHERE id = ?', args: [req.user.id] });
+    res.json({ ok: true, totpEnabled: true });
+  } catch {
+    res.status(500).json({ error: 'Failed to enable 2FA' });
+  }
+});
+
+router.post('/2fa/disable', async (req, res) => {
+  try {
+    const db = getDb();
+    await db.execute({
+      sql: 'UPDATE users SET totp_enabled = 0, totp_secret = NULL WHERE id = ?',
+      args: [req.user.id],
+    });
+    res.json({ ok: true, totpEnabled: false });
+  } catch {
+    res.status(500).json({ error: 'Failed to disable 2FA' });
+  }
+});
+
+// Telegram MTProto Integration
+router.get('/telegram/status', async (req, res) => {
+  res.json({
+    connected: Boolean(req.user.tg_username || req.user.tg_connected_at),
+    username: req.user.tg_username || null,
+    phone: req.user.tg_phone || null,
+    connectedAt: req.user.tg_connected_at || null,
+  });
+});
+
+router.post('/telegram/send-code', async (req, res) => {
+  try {
+    const result = await startPhoneAuth(req.user.id, req.body.phoneNumber);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message || 'Failed to send Telegram verification code' });
+  }
+});
+
+router.post('/telegram/verify-code', async (req, res) => {
+  try {
+    const result = await verifyPhoneCode(req.user.id, req.body.code);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message || 'Verification failed' });
+  }
+});
+
+router.post('/telegram/verify-2fa', async (req, res) => {
+  try {
+    const result = await verifyTwoFactorPassword(req.user.id, req.body.password);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message || '2FA verification failed' });
+  }
+});
+
+router.post('/telegram/disconnect', async (req, res) => {
+  try {
+    await disconnectUser(req.user.id);
+    res.json({ ok: true, connected: false });
+  } catch {
+    res.status(500).json({ error: 'Failed to disconnect Telegram' });
+  }
+});
+
+// Storage & Analytics
+router.get('/analytics', async (req, res) => {
+  try {
+    const db = getDb();
+    const filesRes = await db.execute({
+      sql: 'SELECT mime_type, size, is_imported, storage_type FROM files WHERE user_id = ? AND is_trashed = 0',
+      args: [req.user.id],
+    });
+    const foldersRes = await db.execute({
+      sql: 'SELECT COUNT(*) AS cnt FROM folders WHERE user_id = ? AND is_trashed = 0',
+      args: [req.user.id],
+    });
+
+    let totalBytes = 0;
+    let importedCount = 0;
+    const breakdown = {
+      videos: { count: 0, bytes: 0 },
+      photos: { count: 0, bytes: 0 },
+      pdfs: { count: 0, bytes: 0 },
+      audio: { count: 0, bytes: 0 },
+      other: { count: 0, bytes: 0 },
+    };
+
+    for (const f of filesRes.rows) {
+      const sz = Number(f.size || 0);
+      totalBytes += sz;
+      if (f.is_imported) importedCount += 1;
+
+      const m = String(f.mime_type || '');
+      if (m.startsWith('video/')) {
+        breakdown.videos.count += 1;
+        breakdown.videos.bytes += sz;
+      } else if (m.startsWith('image/')) {
+        breakdown.photos.count += 1;
+        breakdown.photos.bytes += sz;
+      } else if (m.includes('pdf') || m.startsWith('text/') || m.includes('document')) {
+        breakdown.pdfs.count += 1;
+        breakdown.pdfs.bytes += sz;
+      } else if (m.startsWith('audio/')) {
+        breakdown.audio.count += 1;
+        breakdown.audio.bytes += sz;
+      } else {
+        breakdown.other.count += 1;
+        breakdown.other.bytes += sz;
+      }
+    }
+
+    res.json({
+      totalBytes,
+      totalFiles: filesRes.rows.length,
+      totalFolders: Number(foldersRes.rows[0]?.cnt || 0),
+      importedCount,
+      breakdown,
+    });
+  } catch (err) {
+    console.error('[Account] Analytics error:', err);
+    res.status(500).json({ error: 'Failed to load storage analytics' });
+  }
+});
+
+module.exports = router;
