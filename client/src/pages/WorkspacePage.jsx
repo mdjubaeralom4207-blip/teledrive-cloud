@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Menu,
   Search,
@@ -75,19 +75,23 @@ const SECTION_LABELS = {
 
 export default function WorkspacePage({ darkMode, setDarkMode }) {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { user, logout } = useAuth();
   const { showToast } = useToast();
   const { activeCount, setIsModalOpen, isModalOpen, subscribeComplete } = useUpload();
 
   const searchInputRef = useRef(null);
   const longPressTimerRef = useRef(null);
+  const workspaceCacheRef = useRef(new Map());
+  const backHandlerRef = useRef(() => 'ROOT');
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [section, setSection] = useState('drive');
-  const [currentFolderId, setCurrentFolderId] = useState(null);
+  const [section, setSection] = useState(() => searchParams.get('section') || 'drive');
+  const [currentFolderId, setCurrentFolderId] = useState(() => searchParams.get('folder') || null);
   const [breadcrumbs, setBreadcrumbs] = useState([]);
   const [category, setCategory] = useState('all');
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [sort, setSort] = useState('date-desc');
   const [viewMode, setViewMode] = useState('grid');
   const [avatarMenuOpen, setAvatarMenuOpen] = useState(false);
@@ -112,39 +116,148 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
   const [moveTarget, setMoveTarget] = useState(null); // { file, bulkFileIds }
   const [infoFile, setInfoFile] = useState(null);
 
-  const loadWorkspace = useCallback(async () => {
-    setLoading(true);
-    try {
-      const fParams = new URLSearchParams({ section });
-      if (currentFolderId && section === 'drive') fParams.set('parentId', currentFolderId);
-      if (search.trim()) fParams.set('search', search.trim());
+  const goToLocation = useCallback(
+    (nextSection, nextFolderId = null) => {
+      setSection(nextSection);
+      setCurrentFolderId(nextFolderId);
+      const nextParams = new URLSearchParams();
+      if (nextSection && nextSection !== 'drive') nextParams.set('section', nextSection);
+      if (nextSection === 'drive' && nextFolderId) nextParams.set('folder', nextFolderId);
+      setSearchParams(nextParams);
+    },
+    [setSearchParams]
+  );
 
-      const fileParams = new URLSearchParams({ section, category, sort });
-      if (currentFolderId && section === 'drive') fileParams.set('folderId', currentFolderId);
-      if (search.trim()) fileParams.set('search', search.trim());
+  useEffect(() => {
+    const urlSection = searchParams.get('section') || 'drive';
+    const urlFolder = searchParams.get('folder') || null;
+    setSection(urlSection);
+    setCurrentFolderId(urlFolder);
+  }, [searchParams]);
 
-      const [folderRes, fileRes, analyticsRes] = await Promise.all([
-        apiFetch(`/folders?${fParams.toString()}`),
-        apiFetch(`/files?${fileParams.toString()}`),
-        apiFetch('/account/analytics').catch(() => ({ totalBytes: 0 })),
-      ]);
-
-      setFolders(folderRes.folders || []);
-      setFiles(fileRes.files || []);
-      setStorageBytes(analyticsRes.totalBytes || 0);
-
-      if (section === 'drive' && currentFolderId) {
-        const bcRes = await apiFetch(`/folders/${currentFolderId}/breadcrumbs`);
-        setBreadcrumbs(bcRes.breadcrumbs || []);
-      } else {
-        setBreadcrumbs([]);
-      }
-    } catch (err) {
-      showToast(err.message || 'Failed to load workspace', 'error');
-    } finally {
-      setLoading(false);
+  useEffect(() => {
+    if (!search.trim()) {
+      setDebouncedSearch('');
+      return undefined;
     }
-  }, [section, currentFolderId, category, search, sort, showToast]);
+    const t = setTimeout(() => setDebouncedSearch(search.trim()), 250);
+    return () => clearTimeout(t);
+  }, [search]);
+
+  backHandlerRef.current = () => {
+    if (playerFile) {
+      setPlayerFile(null);
+      return 'HANDLED';
+    }
+    if (shareTarget) {
+      setShareTarget(null);
+      return 'HANDLED';
+    }
+    if (renameTarget) {
+      setRenameTarget(null);
+      return 'HANDLED';
+    }
+    if (moveTarget) {
+      setMoveTarget(null);
+      return 'HANDLED';
+    }
+    if (infoFile) {
+      setInfoFile(null);
+      return 'HANDLED';
+    }
+    if (newFolderOpen) {
+      setNewFolderOpen(false);
+      return 'HANDLED';
+    }
+    if (importOpen) {
+      setImportOpen(false);
+      return 'HANDLED';
+    }
+    if (isModalOpen) {
+      setIsModalOpen(false);
+      return 'HANDLED';
+    }
+    if (sidebarOpen) {
+      setSidebarOpen(false);
+      return 'HANDLED';
+    }
+    if (avatarMenuOpen) {
+      setAvatarMenuOpen(false);
+      return 'HANDLED';
+    }
+    if (openMenuKey) {
+      setOpenMenuKey(null);
+      return 'HANDLED';
+    }
+    if (selectMode) {
+      setSelectMode(false);
+      setSelectedIds(new Set());
+      return 'HANDLED';
+    }
+    if (search.trim()) {
+      setSearch('');
+      return 'HANDLED';
+    }
+    if (section === 'drive' && currentFolderId) {
+      const parentId = breadcrumbs.length >= 2 ? breadcrumbs[breadcrumbs.length - 2].id : null;
+      goToLocation('drive', parentId);
+      return 'HANDLED';
+    }
+    if (section !== 'drive') {
+      goToLocation('drive', null);
+      return 'HANDLED';
+    }
+    return 'ROOT';
+  };
+
+  useEffect(() => {
+    window.__teledriveBackPress = () => backHandlerRef.current();
+    return () => {
+      delete window.__teledriveBackPress;
+    };
+  }, []);
+
+  const loadWorkspace = useCallback(
+    async ({ force = false } = {}) => {
+      const cacheKey = `${section}|${currentFolderId || ''}|${category}|${debouncedSearch}|${sort}`;
+      const cached = workspaceCacheRef.current.get(cacheKey);
+      if (cached && !force) {
+        setFolders(cached.folders || []);
+        setFiles(cached.files || []);
+        setBreadcrumbs(cached.breadcrumbs || []);
+        setStorageBytes(cached.totalBytes || 0);
+        setLoading(false);
+      } else if (!cached) {
+        setLoading(true);
+      }
+
+      try {
+        const params = new URLSearchParams({ section, category, sort });
+        if (currentFolderId && section === 'drive') params.set('folderId', currentFolderId);
+        if (debouncedSearch) params.set('search', debouncedSearch);
+
+        const res = await apiFetch(`/files/workspace?${params.toString()}`);
+        workspaceCacheRef.current.set(cacheKey, res);
+
+        setFolders(res.folders || []);
+        setFiles(res.files || []);
+        setBreadcrumbs(res.breadcrumbs || []);
+        setStorageBytes(res.totalBytes || 0);
+      } catch (err) {
+        if (!cached) {
+          showToast(err.message || 'Failed to load workspace', 'error');
+        }
+      } finally {
+        setLoading(false);
+      }
+    },
+    [section, currentFolderId, category, debouncedSearch, sort, showToast]
+  );
+
+  const reloadFresh = useCallback(() => {
+    workspaceCacheRef.current.clear();
+    return loadWorkspace({ force: true });
+  }, [loadWorkspace]);
 
   useEffect(() => {
     loadWorkspace();
@@ -152,9 +265,9 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
 
   useEffect(() => {
     return subscribeComplete(() => {
-      loadWorkspace();
+      reloadFresh();
     });
-  }, [subscribeComplete, loadWorkspace]);
+  }, [subscribeComplete, reloadFresh]);
 
   useEffect(() => {
     const handler = () => {
@@ -178,8 +291,7 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
   }, []);
 
   const handleSelectSection = (sec) => {
-    setSection(sec);
-    setCurrentFolderId(null);
+    goToLocation(sec, null);
     setBreadcrumbs([]);
     setSelectMode(false);
     setSelectedIds(new Set());
@@ -220,7 +332,7 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
       );
       setSelectedIds(new Set());
       setSelectMode(false);
-      loadWorkspace();
+      reloadFresh();
     } catch (err) {
       showToast(err.message || 'Bulk action failed', 'error');
     }
@@ -233,7 +345,7 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
       showToast(`Trash emptied (${res.deletedFiles} files removed)`, 'info');
       setSelectedIds(new Set());
       setSelectMode(false);
-      loadWorkspace();
+      reloadFresh();
     } catch (err) {
       showToast(err.message || 'Failed to empty trash', 'error');
     }
@@ -252,7 +364,7 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
           : `All recent files in ${res.channelTitle} are already synced.`,
         res.syncedCount > 0 ? 'success' : 'info'
       );
-      loadWorkspace();
+      reloadFresh();
     } catch (err) {
       showToast(err.message || 'Failed to sync channel', 'error');
     } finally {
@@ -262,46 +374,70 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
 
   const handleToggleStar = async (item, kind = 'file') => {
     const nextVal = !item.is_starred;
+    if (kind === 'folder') {
+      setFolders((prev) => prev.map((f) => (f.id === item.id ? { ...f, is_starred: nextVal ? 1 : 0 } : f)));
+    } else {
+      setFiles((prev) => prev.map((f) => (f.id === item.id ? { ...f, is_starred: nextVal ? 1 : 0 } : f)));
+    }
     try {
       const endpoint = kind === 'folder' ? `/folders/${item.id}` : `/files/${item.id}`;
       await apiFetch(endpoint, { method: 'PATCH', body: { is_starred: nextVal } });
       showToast(nextVal ? 'Added to Starred' : 'Removed from Starred', 'info');
-      loadWorkspace();
+      reloadFresh();
     } catch (err) {
       showToast(err.message, 'error');
+      reloadFresh();
     }
   };
 
   const handleTrash = async (item, kind = 'file') => {
+    if (kind === 'folder') {
+      setFolders((prev) => prev.filter((f) => f.id !== item.id));
+    } else {
+      setFiles((prev) => prev.filter((f) => f.id !== item.id));
+    }
     try {
       const endpoint = kind === 'folder' ? `/folders/${item.id}` : `/files/${item.id}`;
       await apiFetch(endpoint, { method: 'PATCH', body: { is_trashed: true } });
       showToast('Moved to Trash', 'info');
-      loadWorkspace();
+      reloadFresh();
     } catch (err) {
       showToast(err.message, 'error');
+      reloadFresh();
     }
   };
 
   const handleRestore = async (item, kind = 'file') => {
+    if (kind === 'folder') {
+      setFolders((prev) => prev.filter((f) => f.id !== item.id));
+    } else {
+      setFiles((prev) => prev.filter((f) => f.id !== item.id));
+    }
     try {
       const endpoint = kind === 'folder' ? `/folders/${item.id}/restore` : `/files/${item.id}/restore`;
       await apiFetch(endpoint, { method: 'POST' });
       showToast('Restored from Trash', 'success');
-      loadWorkspace();
+      reloadFresh();
     } catch (err) {
       showToast(err.message, 'error');
+      reloadFresh();
     }
   };
 
   const handleDeleteForever = async (item, kind = 'file') => {
+    if (kind === 'folder') {
+      setFolders((prev) => prev.filter((f) => f.id !== item.id));
+    } else {
+      setFiles((prev) => prev.filter((f) => f.id !== item.id));
+    }
     try {
       const endpoint = kind === 'folder' ? `/folders/${item.id}` : `/files/${item.id}`;
       await apiFetch(endpoint, { method: 'DELETE' });
       showToast('Permanently deleted', 'info');
-      loadWorkspace();
+      reloadFresh();
     } catch (err) {
       showToast(err.message, 'error');
+      reloadFresh();
     }
   };
 
@@ -420,7 +556,7 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
 
           <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
             <button
-              onClick={loadWorkspace}
+              onClick={() => reloadFresh()}
               className="p-2 rounded-lg text-slate-500 hover:text-slate-800 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
               title="Refresh"
             >
@@ -493,7 +629,7 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-xs sm:text-sm font-semibold overflow-x-auto no-scrollbar">
               <button
-                onClick={() => setCurrentFolderId(null)}
+                onClick={() => goToLocation(section, null)}
                 className={`hover:text-blue-600 transition shrink-0 ${
                   breadcrumbs.length === 0
                     ? 'text-slate-900 dark:text-white'
@@ -507,7 +643,7 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
                 <React.Fragment key={bc.id}>
                   <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                   <button
-                    onClick={() => setCurrentFolderId(bc.id)}
+                    onClick={() => goToLocation('drive', bc.id)}
                     className={`truncate max-w-[160px] hover:text-blue-600 transition ${
                       idx === breadcrumbs.length - 1
                         ? 'text-slate-900 dark:text-white font-bold'
@@ -620,8 +756,7 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
                       key={folder.id}
                       onClick={() => {
                         if (section !== 'trash') {
-                          setSection('drive');
-                          setCurrentFolderId(folder.id);
+                          goToLocation('drive', folder.id);
                         }
                       }}
                       className="relative group p-3.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-blue-400/70 shadow-xs hover:shadow-md transition cursor-pointer"
@@ -1106,7 +1241,7 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
         open={newFolderOpen}
         onClose={() => setNewFolderOpen(false)}
         parentId={currentFolderId}
-        onCreated={loadWorkspace}
+        onCreated={reloadFresh}
       />
 
       <UploadModal
@@ -1119,7 +1254,7 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
         open={importOpen}
         onClose={() => setImportOpen(false)}
         folderId={currentFolderId}
-        onImported={loadWorkspace}
+        onImported={reloadFresh}
       />
 
       <MediaPlayerModal
@@ -1136,14 +1271,14 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
         item={shareTarget?.item}
         kind={shareTarget?.kind}
         onClose={() => setShareTarget(null)}
-        onUpdated={loadWorkspace}
+        onUpdated={reloadFresh}
       />
 
       <RenameModal
         item={renameTarget?.item}
         kind={renameTarget?.kind}
         onClose={() => setRenameTarget(null)}
-        onRenamed={loadWorkspace}
+        onRenamed={reloadFresh}
       />
 
       <MoveModal
@@ -1153,7 +1288,7 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
         onMoved={() => {
           setSelectedIds(new Set());
           setSelectMode(false);
-          loadWorkspace();
+          reloadFresh();
         }}
       />
 

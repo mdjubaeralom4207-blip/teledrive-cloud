@@ -50,7 +50,120 @@ function buildOrderClause(sort, alias = '') {
   }
 }
 
+async function listFilesForUser(db, user, { section, folderId, category, search, sort }) {
+  if (section === 'shared') {
+    const catClause = buildCategoryClause(category, 'f');
+    const orderClause = buildOrderClause(sort, 'f');
+    const args = [user.email];
+    let searchClause = '';
+    if (search) {
+      searchClause = 'AND LOWER(f.name) LIKE ?';
+      args.push(`%${search}%`);
+    }
+
+    const result = await db.execute({
+      sql: `SELECT f.*, fs.role AS shared_role, u.full_name AS owner_name, u.email AS owner_email
+            FROM file_shares fs
+            JOIN files f ON f.id = fs.file_id
+            JOIN users u ON u.id = f.user_id
+            WHERE LOWER(fs.shared_with_email) = LOWER(?)
+              AND f.is_trashed = 0
+              AND ${catClause}
+              ${searchClause}
+            ORDER BY ${orderClause}`,
+      args,
+    });
+    return result.rows;
+  }
+
+  const conditions = ['user_id = ?'];
+  const args = [user.id];
+
+  if (section === 'trash') {
+    conditions.push('is_trashed = 1');
+  } else {
+    conditions.push('is_trashed = 0');
+  }
+
+  if (section === 'imported') {
+    conditions.push('is_imported = 1');
+  } else if (section === 'starred') {
+    conditions.push('is_starred = 1');
+  } else if (section === 'drive' && !search) {
+    if (folderId) {
+      conditions.push('folder_id = ?');
+      args.push(folderId);
+    } else {
+      conditions.push('folder_id IS NULL');
+    }
+  }
+
+  conditions.push(buildCategoryClause(category));
+
+  if (search) {
+    conditions.push('LOWER(name) LIKE ?');
+    args.push(`%${search}%`);
+  }
+
+  const orderClause = buildOrderClause(sort);
+  const result = await db.execute({
+    sql: `SELECT * FROM files WHERE ${conditions.join(' AND ')} ORDER BY ${orderClause}`,
+    args,
+  });
+  return result.rows;
+}
+
+async function listFoldersForUser(db, userId, { section, folderId, search }) {
+  if (section !== 'drive' || search) return [];
+  const res = folderId
+    ? await db.execute({
+        sql: 'SELECT * FROM folders WHERE user_id = ? AND parent_id = ? ORDER BY name ASC',
+        args: [userId, folderId],
+      })
+    : await db.execute({
+        sql: 'SELECT * FROM folders WHERE user_id = ? AND parent_id IS NULL ORDER BY name ASC',
+        args: [userId],
+      });
+  return res.rows;
+}
+
+async function buildBreadcrumbsForUser(db, userId, { section, folderId }) {
+  if (section !== 'drive' || !folderId) return [];
+  const crumbs = [];
+  let cursorId = folderId;
+  let guard = 0;
+  while (cursorId && guard < 20) {
+    guard += 1;
+    const fRes = await db.execute({
+      sql: 'SELECT id, name, parent_id FROM folders WHERE id = ? AND user_id = ?',
+      args: [cursorId, userId],
+    });
+    const row = fRes.rows[0];
+    if (!row) break;
+    crumbs.unshift({ id: row.id, name: row.name });
+    cursorId = row.parent_id;
+  }
+  return crumbs;
+}
+
 router.get('/', async (req, res) => {
+  try {
+    const db = getDb();
+    const files = await listFilesForUser(db, req.user, {
+      section: String(req.query.section || 'drive'),
+      folderId: req.query.folderId ? String(req.query.folderId) : null,
+      category: String(req.query.category || 'all'),
+      search: String(req.query.search || '').trim().toLowerCase(),
+      sort: String(req.query.sort || 'date-desc'),
+    });
+    res.json({ files });
+  } catch (err) {
+    console.error('[Files] List error:', err);
+    res.status(500).json({ error: 'Failed to load files' });
+  }
+});
+
+router.get('/workspace', async (req, res) => {
   try {
     const db = getDb();
     const section = String(req.query.section || 'drive');
@@ -59,70 +172,25 @@ router.get('/', async (req, res) => {
     const search = String(req.query.search || '').trim().toLowerCase();
     const sort = String(req.query.sort || 'date-desc');
 
-    if (section === 'shared') {
-      const catClause = buildCategoryClause(category, 'f');
-      const orderClause = buildOrderClause(sort, 'f');
-      const args = [req.user.email];
-      let searchClause = '';
-      if (search) {
-        searchClause = 'AND LOWER(f.name) LIKE ?';
-        args.push(`%${search}%`);
-      }
+    const [folders, files, breadcrumbs, statsRes] = await Promise.all([
+      listFoldersForUser(db, req.user.id, { section, folderId, search }),
+      listFilesForUser(db, req.user, { section, folderId, category, search, sort }),
+      buildBreadcrumbsForUser(db, req.user.id, { section, folderId }),
+      db.execute({
+        sql: 'SELECT COALESCE(SUM(size), 0) AS totalBytes FROM files WHERE user_id = ? AND is_trashed = 0',
+        args: [req.user.id],
+      }),
+    ]);
 
-      const result = await db.execute({
-        sql: `SELECT f.*, fs.role AS shared_role, u.full_name AS owner_name, u.email AS owner_email
-              FROM file_shares fs
-              JOIN files f ON f.id = fs.file_id
-              JOIN users u ON u.id = f.user_id
-              WHERE LOWER(fs.shared_with_email) = LOWER(?)
-                AND f.is_trashed = 0
-                AND ${catClause}
-                ${searchClause}
-              ORDER BY ${orderClause}`,
-        args,
-      });
-      return res.json({ files: result.rows });
-    }
-
-    const conditions = ['user_id = ?'];
-    const args = [req.user.id];
-
-    if (section === 'trash') {
-      conditions.push('is_trashed = 1');
-    } else {
-      conditions.push('is_trashed = 0');
-    }
-
-    if (section === 'imported') {
-      conditions.push('is_imported = 1');
-    } else if (section === 'starred') {
-      conditions.push('is_starred = 1');
-    } else if (section === 'drive' && !search) {
-      if (folderId) {
-        conditions.push('folder_id = ?');
-        args.push(folderId);
-      } else {
-        conditions.push('folder_id IS NULL');
-      }
-    }
-
-    conditions.push(buildCategoryClause(category));
-
-    if (search) {
-      conditions.push('LOWER(name) LIKE ?');
-      args.push(`%${search}%`);
-    }
-
-    const orderClause = buildOrderClause(sort);
-    const result = await db.execute({
-      sql: `SELECT * FROM files WHERE ${conditions.join(' AND ')} ORDER BY ${orderClause}`,
-      args,
+    res.json({
+      folders,
+      files,
+      breadcrumbs,
+      totalBytes: Number(statsRes.rows[0]?.totalBytes || 0),
     });
-
-    res.json({ files: result.rows });
   } catch (err) {
-    console.error('[Files] List error:', err);
-    res.status(500).json({ error: 'Failed to load files' });
+    console.error('[Files] Workspace load error:', err);
+    res.status(500).json({ error: 'Failed to load workspace' });
   }
 });
 

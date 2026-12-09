@@ -4,6 +4,7 @@ const bigInt = require('big-integer');
 const { TELEGRAM_API_ID, TELEGRAM_API_HASH } = require('../config');
 const { encryptString, decryptString } = require('../crypto');
 const { getDb } = require('../db');
+const { invalidateUserCache } = require('../middleware/auth');
 
 const activeClients = new Map(); // userId -> TelegramClient
 const pendingAuth = new Map();   // userId -> { client, phoneNumber, phoneCodeHash, createdAt }
@@ -70,6 +71,7 @@ async function persistConnectedSession(userId, client, phoneNumber) {
     prev.disconnect().catch(() => {});
   }
   activeClients.set(userId, client);
+  invalidateUserCache(userId);
 
   return { username, phone: phoneNumber || me?.phone || '', connectedAt: now };
 }
@@ -206,6 +208,7 @@ async function disconnectUser(userId) {
     sql: "UPDATE users SET tg_session_enc = NULL, tg_username = NULL, tg_phone = NULL, tg_connected_at = NULL, tg_storage_chat_id = 'me', tg_storage_chat_title = 'Saved Messages' WHERE id = ?",
     args: [userId],
   });
+  invalidateUserCache(userId);
 }
 
 function normalizeId(val) {
@@ -316,6 +319,7 @@ async function setUserStorageTarget(userId, { chatId, chatTitle }) {
       sql: "UPDATE users SET tg_storage_chat_id = 'me', tg_storage_chat_title = 'Saved Messages' WHERE id = ?",
       args: [userId],
     });
+    invalidateUserCache(userId);
     return { storageChatId: 'me', storageChatTitle: 'Saved Messages' };
   }
 
@@ -351,6 +355,7 @@ async function setUserStorageTarget(userId, { chatId, chatTitle }) {
     sql: 'UPDATE users SET tg_storage_chat_id = ?, tg_storage_chat_title = ? WHERE id = ?',
     args: [canonicalId, resolvedTitle, userId],
   });
+  invalidateUserCache(userId);
 
   return { storageChatId: canonicalId, storageChatTitle: resolvedTitle };
 }

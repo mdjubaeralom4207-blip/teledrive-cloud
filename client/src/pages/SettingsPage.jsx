@@ -64,6 +64,16 @@ export default function SettingsPage() {
   }, [searchParams]);
 
   useEffect(() => {
+    window.__teledriveBackPress = () => {
+      navigate('/drive');
+      return 'HANDLED';
+    };
+    return () => {
+      delete window.__teledriveBackPress;
+    };
+  }, [navigate]);
+
+  useEffect(() => {
     if (user) {
       setFullName(user.fullName || '');
       setEmail(user.email || '');

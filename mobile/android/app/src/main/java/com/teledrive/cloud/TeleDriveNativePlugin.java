@@ -70,8 +70,59 @@ public class TeleDriveNativePlugin extends Plugin {
         i.putExtra("text", call.getString("text", ""));
         i.putExtra("progress", call.getInt("progress", 0));
         i.putExtra("indeterminate", Boolean.TRUE.equals(call.getBoolean("indeterminate", false)));
+        i.putExtra("isPaused", Boolean.TRUE.equals(call.getBoolean("isPaused", false)));
         getContext().startService(i);
         call.resolve();
+    }
+
+    @PluginMethod
+    public void getNativeUploads(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("jobsJson", UploadForegroundService.getActiveJobsJson().toString());
+        ret.put("paused", UploadForegroundService.isCurrentlyPaused());
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void pauseNativeUpload(PluginCall call) {
+        Intent i = new Intent(getContext(), UploadForegroundService.class);
+        i.setAction(UploadForegroundService.ACTION_PAUSE_UPLOAD);
+        String jobId = call.getString("jobId", "");
+        if (jobId != null && !jobId.isEmpty()) {
+            i.putExtra("jobId", jobId);
+        }
+        getContext().startService(i);
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void resumeNativeUpload(PluginCall call) {
+        Intent i = new Intent(getContext(), UploadForegroundService.class);
+        i.setAction(UploadForegroundService.ACTION_RESUME_UPLOAD);
+        String jobId = call.getString("jobId", "");
+        if (jobId != null && !jobId.isEmpty()) {
+            i.putExtra("jobId", jobId);
+        }
+        getContext().startService(i);
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void cancelNativeUpload(PluginCall call) {
+        Intent i = new Intent(getContext(), UploadForegroundService.class);
+        i.setAction(UploadForegroundService.ACTION_CANCEL_UPLOAD);
+        String jobId = call.getString("jobId", "");
+        if (jobId != null && !jobId.isEmpty()) {
+            i.putExtra("jobId", jobId);
+        }
+        getContext().startService(i);
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
     }
 
     @PluginMethod

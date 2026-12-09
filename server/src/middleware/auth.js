@@ -28,17 +28,35 @@ function extractToken(req) {
   return null;
 }
 
+const USER_CACHE_TTL_MS = 30 * 1000;
+const userCache = new Map(); // userId -> { user, expiresAt }
+
+function invalidateUserCache(userId) {
+  if (userId != null) {
+    userCache.delete(String(userId));
+  }
+}
+
 async function resolveUserFromRequest(req) {
   const token = extractToken(req);
   if (!token) return null;
   try {
     const payload = jwt.verify(token, JWT_SECRET);
+    const cacheKey = String(payload.sub);
+    const cached = userCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.user;
+    }
     const db = getDb();
     const result = await db.execute({
       sql: 'SELECT id, full_name, email, email_verified, totp_enabled, tg_username, tg_phone, tg_connected_at, tg_storage_chat_id, tg_storage_chat_title, created_at FROM users WHERE id = ?',
       args: [payload.sub],
     });
-    return result.rows[0] || null;
+    const user = result.rows[0] || null;
+    if (user) {
+      userCache.set(cacheKey, { user, expiresAt: Date.now() + USER_CACHE_TTL_MS });
+    }
+    return user;
   } catch {
     return null;
   }
@@ -62,6 +80,7 @@ module.exports = {
   signUserToken,
   setAuthCookie,
   clearAuthCookie,
+  invalidateUserCache,
   requireAuth,
   optionalAuth,
 };

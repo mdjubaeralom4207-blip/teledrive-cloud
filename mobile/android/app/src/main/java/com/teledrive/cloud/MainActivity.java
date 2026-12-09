@@ -12,19 +12,31 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.text.TextUtils;
 import android.webkit.CookieManager;
 import android.webkit.URLUtil;
 import android.widget.Toast;
 
+import androidx.activity.OnBackPressedCallback;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 
 import com.getcapacitor.BridgeActivity;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.Set;
 
 public class MainActivity extends BridgeActivity {
     private static final String BASE_URL = "https://teledrive-cloud.onrender.com";
+    private static final String EXTRA_SHARE_HANDLED = "td_share_handled";
+    private static volatile String lastShareSignature = "";
+    private static volatile long lastShareTimeMs = 0L;
+    private long lastBackPressMs = 0L;
 
     private final BroadcastReceiver uploadDoneReceiver = new BroadcastReceiver() {
         @Override
@@ -33,6 +45,43 @@ public class MainActivity extends BridgeActivity {
                 bridge.getWebView().post(() ->
                         bridge.triggerWindowJSEvent("teledrive-native-upload-done")
                 );
+            }
+        }
+    };
+
+    private final BroadcastReceiver uploadProgressReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (bridge == null || bridge.getWebView() == null || intent == null) return;
+            try {
+                JSONObject payload = new JSONObject();
+                String jobStr = intent.getStringExtra("job");
+                String jobsStr = intent.getStringExtra("jobs");
+                if (jobStr != null && !jobStr.isEmpty()) {
+                    payload.put("job", new JSONObject(jobStr));
+                }
+                if (jobsStr != null && !jobsStr.isEmpty()) {
+                    payload.put("jobs", new JSONArray(jobsStr));
+                }
+                final String js = "window.dispatchEvent(new CustomEvent('teledrive-native-progress', { detail: " + payload.toString() + " }))";
+                bridge.getWebView().post(() -> bridge.getWebView().evaluateJavascript(js, null));
+            } catch (Exception ignored) {
+            }
+        }
+    };
+
+    private final BroadcastReceiver uploadControlReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (bridge == null || bridge.getWebView() == null || intent == null) return;
+            try {
+                String command = intent.getStringExtra("command");
+                if (command == null || command.isEmpty()) return;
+                JSONObject payload = new JSONObject();
+                payload.put("command", command);
+                final String js = "window.dispatchEvent(new CustomEvent('teledrive-native-upload-control', { detail: " + payload.toString() + " }))";
+                bridge.getWebView().post(() -> bridge.getWebView().evaluateJavascript(js, null));
+            } catch (Exception ignored) {
             }
         }
     };
@@ -57,28 +106,62 @@ public class MainActivity extends BridgeActivity {
             }
         }
 
-        IntentFilter filter = new IntentFilter(UploadForegroundService.ACTION_BROADCAST_DONE);
-        if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(uploadDoneReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
-        } else {
-            registerReceiver(uploadDoneReceiver, filter);
-        }
+        registerReceiverCompat(uploadDoneReceiver, new IntentFilter(UploadForegroundService.ACTION_BROADCAST_DONE));
+        registerReceiverCompat(uploadProgressReceiver, new IntentFilter(UploadForegroundService.ACTION_BROADCAST_PROGRESS));
+        registerReceiverCompat(uploadControlReceiver, new IntentFilter(UploadForegroundService.ACTION_BROADCAST_CONTROL));
+
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                if (bridge != null && bridge.getWebView() != null) {
+                    bridge.getWebView().evaluateJavascript(
+                            "(function(){ try { return typeof window.__teledriveBackPress === 'function' ? String(window.__teledriveBackPress()) : 'EXIT'; } catch(e) { return 'EXIT'; } })()",
+                            value -> {
+                                String cleaned = value != null ? value.replace("\"", "").trim() : "EXIT";
+                                if ("HANDLED".equals(cleaned)) {
+                                    return;
+                                }
+                                long now = System.currentTimeMillis();
+                                if (now - lastBackPressMs < 2000L) {
+                                    finish();
+                                } else {
+                                    lastBackPressMs = now;
+                                    Toast.makeText(MainActivity.this, "Press back again to exit", Toast.LENGTH_SHORT).show();
+                                }
+                            }
+                    );
+                } else {
+                    finish();
+                }
+            }
+        });
 
         setupNativeDownloadListener();
         handleShareIntent(getIntent());
     }
 
+    private void registerReceiverCompat(BroadcastReceiver receiver, IntentFilter filter) {
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(receiver, filter);
+        }
+    }
+
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        setIntent(intent);
         handleShareIntent(intent);
     }
 
     @Override
     public void onDestroy() {
-        try {
-            unregisterReceiver(uploadDoneReceiver);
-        } catch (Exception ignored) {
+        for (BroadcastReceiver r : new BroadcastReceiver[]{uploadDoneReceiver, uploadProgressReceiver, uploadControlReceiver}) {
+            try {
+                unregisterReceiver(r);
+            } catch (Exception ignored) {
+            }
         }
         super.onDestroy();
     }
@@ -116,23 +199,55 @@ public class MainActivity extends BridgeActivity {
 
     private void handleShareIntent(Intent intent) {
         if (intent == null || intent.getAction() == null) return;
+        if ((intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return;
+        if (intent.getBooleanExtra(EXTRA_SHARE_HANDLED, false)) return;
+
         String action = intent.getAction();
-        ArrayList<Uri> uris = new ArrayList<>();
+        Set<Uri> uniqueSet = new LinkedHashSet<>();
 
         if (Intent.ACTION_SEND.equals(action)) {
             Uri uri = intent.getParcelableExtra(Intent.EXTRA_STREAM);
-            if (uri != null) uris.add(uri);
+            if (uri != null) uniqueSet.add(uri);
         } else if (Intent.ACTION_SEND_MULTIPLE.equals(action)) {
             ArrayList<Uri> list = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
-            if (list != null) uris.addAll(list);
+            if (list != null) {
+                for (Uri u : list) {
+                    if (u != null) uniqueSet.add(u);
+                }
+            }
         }
 
-        if (uris.isEmpty()) return;
+        if (uniqueSet.isEmpty()) return;
+
+        ArrayList<String> sigParts = new ArrayList<>();
+        for (Uri u : uniqueSet) {
+            sigParts.add(u.toString());
+        }
+        Collections.sort(sigParts);
+        String signature = action + "|" + TextUtils.join("|", sigParts);
+        long now = System.currentTimeMillis();
+        if (signature.equals(lastShareSignature) && (now - lastShareTimeMs) < 10000L) {
+            intent.putExtra(EXTRA_SHARE_HANDLED, true);
+            return;
+        }
 
         String cookies = CookieManager.getInstance().getCookie(BASE_URL);
         if (cookies == null || cookies.isEmpty()) {
             Toast.makeText(this, "Please sign in to TeleDrive Cloud first, then share again.", Toast.LENGTH_LONG).show();
             return;
+        }
+
+        lastShareSignature = signature;
+        lastShareTimeMs = now;
+        intent.putExtra(EXTRA_SHARE_HANDLED, true);
+        setIntent(new Intent(Intent.ACTION_MAIN));
+
+        ArrayList<Uri> uris = new ArrayList<>(uniqueSet);
+        for (Uri u : uris) {
+            try {
+                getContentResolver().takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (Exception ignored) {
+            }
         }
 
         Intent svc = new Intent(this, UploadForegroundService.class);

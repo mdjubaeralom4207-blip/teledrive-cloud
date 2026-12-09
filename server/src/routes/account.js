@@ -1,6 +1,6 @@
 const express = require('express');
 const { getDb } = require('../db');
-const { requireAuth } = require('../middleware/auth');
+const { requireAuth, invalidateUserCache } = require('../middleware/auth');
 const {
   hashPassword,
   verifyPassword,
@@ -45,6 +45,7 @@ router.patch('/profile', async (req, res) => {
       sql: 'UPDATE users SET full_name = ?, email = ? WHERE id = ?',
       args: [fullName, email, req.user.id],
     });
+    invalidateUserCache(req.user.id);
 
     const updated = await db.execute({ sql: 'SELECT * FROM users WHERE id = ?', args: [req.user.id] });
     res.json({ ok: true, user: sanitizeUser(updated.rows[0]) });
@@ -102,6 +103,7 @@ router.post('/2fa/enable', async (req, res) => {
       return res.status(400).json({ error: 'Invalid 6-digit authenticator code' });
     }
     await db.execute({ sql: 'UPDATE users SET totp_enabled = 1 WHERE id = ?', args: [req.user.id] });
+    invalidateUserCache(req.user.id);
     res.json({ ok: true, totpEnabled: true });
   } catch {
     res.status(500).json({ error: 'Failed to enable 2FA' });
@@ -115,6 +117,7 @@ router.post('/2fa/disable', async (req, res) => {
       sql: 'UPDATE users SET totp_enabled = 0, totp_secret = NULL WHERE id = ?',
       args: [req.user.id],
     });
+    invalidateUserCache(req.user.id);
     res.json({ ok: true, totpEnabled: false });
   } catch {
     res.status(500).json({ error: 'Failed to disable 2FA' });

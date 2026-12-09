@@ -10,6 +10,8 @@ import {
   Bell,
   AlertTriangle,
   Smartphone,
+  Pause,
+  Play,
 } from 'lucide-react';
 import { apiFetch } from '../../api/client';
 import { useUpload } from '../../context/UploadContext';
@@ -80,6 +82,8 @@ export default function UploadModal({ open, onClose, folderId }) {
     requestNotificationPermission,
     startUploads,
     startFolderUpload,
+    pauseJob,
+    resumeJob,
     cancelJob,
     cancelAll,
     clearCompleted,
@@ -305,7 +309,7 @@ export default function UploadModal({ open, onClose, folderId }) {
                     Cancel All
                   </button>
                 )}
-                {queue.some((q) => q.status !== 'uploading') && (
+                {queue.some((q) => q.status !== 'uploading' && q.status !== 'paused') && (
                   <button onClick={clearCompleted} className="text-slate-400 hover:text-slate-600">
                     Clear Done
                   </button>
@@ -327,6 +331,11 @@ export default function UploadModal({ open, onClose, folderId }) {
                     >
                       {job.displayPath || job.name}
                     </span>
+                    {job.source === 'native' && (
+                      <span className="shrink-0 px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-400 text-[10px] font-semibold">
+                        Native BG
+                      </span>
+                    )}
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
                     {job.status === 'done' ? (
@@ -339,12 +348,35 @@ export default function UploadModal({ open, onClose, folderId }) {
                       </span>
                     ) : (
                       <>
-                        <span className="text-[11px] font-semibold text-blue-600 dark:text-blue-400">
-                          {job.percent}%
+                        <span
+                          className={`text-[11px] font-semibold ${
+                            job.status === 'paused'
+                              ? 'text-amber-500'
+                              : 'text-blue-600 dark:text-blue-400'
+                          }`}
+                        >
+                          {job.status === 'paused' ? `Paused ${job.percent}%` : `${job.percent}%`}
                         </span>
+                        {job.status === 'paused' ? (
+                          <button
+                            onClick={() => resumeJob(job.localId)}
+                            className="p-1 rounded-md text-emerald-500 hover:bg-emerald-500/10"
+                            title="Resume upload"
+                          >
+                            <Play className="w-3.5 h-3.5" />
+                          </button>
+                        ) : (
+                          <button
+                            onClick={() => pauseJob(job.localId)}
+                            className="p-1 rounded-md text-amber-500 hover:bg-amber-500/10"
+                            title="Pause upload"
+                          >
+                            <Pause className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                         <button
                           onClick={() => cancelJob(job.localId)}
-                          className="text-slate-400 hover:text-rose-500"
+                          className="p-1 rounded-md text-slate-400 hover:text-rose-500"
                           title="Cancel"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
@@ -354,10 +386,12 @@ export default function UploadModal({ open, onClose, folderId }) {
                   </div>
                 </div>
 
-                {job.status === 'uploading' && (
+                {(job.status === 'uploading' || job.status === 'paused') && (
                   <div className="h-1.5 w-full bg-slate-200 dark:bg-slate-700 rounded-full overflow-hidden">
                     <div
-                      className="h-full bg-blue-600 transition-all duration-200"
+                      className={`h-full transition-all duration-200 ${
+                        job.status === 'paused' ? 'bg-amber-500' : 'bg-blue-600'
+                      }`}
                       style={{ width: `${job.percent}%` }}
                     />
                   </div>

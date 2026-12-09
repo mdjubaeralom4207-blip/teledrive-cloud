@@ -30,9 +30,11 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -41,20 +43,53 @@ public class UploadForegroundService extends Service {
     public static final String CHANNEL_PROGRESS = "teledrive_uploads";
     public static final String CHANNEL_ALERTS = "teledrive_uploads_done";
     public static final String ACTION_BROADCAST_DONE = "com.teledrive.cloud.UPLOAD_DONE";
+    public static final String ACTION_BROADCAST_PROGRESS = "com.teledrive.cloud.UPLOAD_PROGRESS";
+    public static final String ACTION_BROADCAST_CONTROL = "com.teledrive.cloud.UPLOAD_CONTROL";
 
     public static final String ACTION_WEB_START = "com.teledrive.cloud.WEB_START";
     public static final String ACTION_WEB_UPDATE = "com.teledrive.cloud.WEB_UPDATE";
     public static final String ACTION_WEB_FINISH = "com.teledrive.cloud.WEB_FINISH";
     public static final String ACTION_NATIVE_UPLOAD = "com.teledrive.cloud.NATIVE_UPLOAD";
+    public static final String ACTION_PAUSE_UPLOAD = "com.teledrive.cloud.PAUSE_UPLOAD";
+    public static final String ACTION_RESUME_UPLOAD = "com.teledrive.cloud.RESUME_UPLOAD";
+    public static final String ACTION_CANCEL_UPLOAD = "com.teledrive.cloud.CANCEL_UPLOAD";
 
     private static final int NOTIF_ID_ONGOING = 1001;
     private static final int CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB aligned to Telegram MTProto
+
+    private static final ConcurrentHashMap<String, JSONObject> activeNativeJobs = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Long> recentUriUploads = new ConcurrentHashMap<>();
+    private static final long SHARE_DEDUP_WINDOW_MS = 15000L;
+    private static final Set<String> cancelledJobIds = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    private static final Object pauseLock = new Object();
+    private static final AtomicInteger jobIdSeq = new AtomicInteger(0);
+    private static volatile boolean isPaused = false;
+    private static volatile boolean isCancelled = false;
+    private static volatile String activeMode = "none";
+    private static volatile String lastWebTitle = "Uploading to TeleDrive Cloud";
+    private static volatile String lastWebText = "Preparing upload...";
+    private static volatile int lastWebProgress = 0;
 
     private NotificationManager notifManager;
     private PowerManager.WakeLock wakeLock;
     private ExecutorService executor;
     private final AtomicInteger pendingNativeJobs = new AtomicInteger(0);
     private final AtomicInteger alertIdSeq = new AtomicInteger(2000);
+
+    public static JSONArray getActiveJobsJson() {
+        JSONArray arr = new JSONArray();
+        for (JSONObject job : activeNativeJobs.values()) {
+            arr.put(job);
+        }
+        return arr;
+    }
+
+    public static boolean isCurrentlyPaused() {
+        return isPaused;
+    }
+
+    private static class CancelledUploadException extends Exception {
+    }
 
     @Override
     public void onCreate() {
@@ -126,17 +161,106 @@ public class UploadForegroundService extends Service {
         }
     }
 
-    private Notification buildProgressNotification(String title, String text, int progress, boolean indeterminate) {
-        return new NotificationCompat.Builder(this, CHANNEL_PROGRESS)
+    private PendingIntent createServiceActionIntent(String action, int requestCode) {
+        Intent intent = new Intent(this, UploadForegroundService.class);
+        intent.setAction(action);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            flags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        return PendingIntent.getService(this, requestCode, intent, flags);
+    }
+
+    private Notification buildProgressNotification(String title, String text, int progress, boolean indeterminate, boolean paused) {
+        String displayText = paused ? ("Paused • " + (text != null ? text : "")) : text;
+        NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL_PROGRESS)
                 .setContentTitle(title)
-                .setContentText(text)
-                .setSmallIcon(android.R.drawable.stat_sys_upload)
+                .setContentText(displayText)
+                .setSmallIcon(paused ? android.R.drawable.ic_media_pause : android.R.drawable.stat_sys_upload)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setContentIntent(createOpenAppIntent())
-                .setProgress(100, Math.max(0, Math.min(100, progress)), indeterminate)
-                .setPriority(NotificationCompat.PRIORITY_LOW)
-                .build();
+                .setProgress(100, Math.max(0, Math.min(100, progress)), indeterminate && !paused)
+                .setPriority(NotificationCompat.PRIORITY_LOW);
+
+        if (paused) {
+            builder.addAction(
+                    android.R.drawable.ic_media_play,
+                    "Resume",
+                    createServiceActionIntent(ACTION_RESUME_UPLOAD, 101)
+            );
+        } else {
+            builder.addAction(
+                    android.R.drawable.ic_media_pause,
+                    "Pause",
+                    createServiceActionIntent(ACTION_PAUSE_UPLOAD, 102)
+            );
+        }
+        builder.addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "Cancel",
+                createServiceActionIntent(ACTION_CANCEL_UPLOAD, 103)
+        );
+        return builder.build();
+    }
+
+    private void broadcastProgress(JSONObject jobJson) {
+        try {
+            Intent intent = new Intent(ACTION_BROADCAST_PROGRESS);
+            intent.setPackage(getPackageName());
+            if (jobJson != null) {
+                intent.putExtra("job", jobJson.toString());
+            }
+            intent.putExtra("jobs", getActiveJobsJson().toString());
+            sendBroadcast(intent);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void broadcastWebControl(String command) {
+        try {
+            Intent intent = new Intent(ACTION_BROADCAST_CONTROL);
+            intent.setPackage(getPackageName());
+            intent.putExtra("command", command);
+            sendBroadcast(intent);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private JSONObject updateNativeJobState(
+            String jobId,
+            String name,
+            long size,
+            long uploadedBytes,
+            int progress,
+            long speedBps,
+            String status,
+            String folderId,
+            String errorMsg
+    ) {
+        JSONObject obj = new JSONObject();
+        try {
+            obj.put("localId", jobId);
+            obj.put("name", name);
+            obj.put("size", Math.max(0L, size));
+            obj.put("uploadedBytes", Math.max(0L, uploadedBytes));
+            obj.put("progress", Math.max(0, Math.min(100, progress)));
+            obj.put("speedBps", Math.max(0L, speedBps));
+            obj.put("status", status);
+            obj.put("folderId", folderId != null && !folderId.isEmpty() ? folderId : JSONObject.NULL);
+            obj.put("source", "native");
+            if (errorMsg != null && !errorMsg.isEmpty()) {
+                obj.put("error", errorMsg);
+            }
+            if ("done".equals(status) || "error".equals(status) || "cancelled".equals(status)) {
+                activeNativeJobs.remove(jobId);
+            } else {
+                activeNativeJobs.put(jobId, obj);
+            }
+            broadcastProgress(obj);
+        } catch (Exception ignored) {
+        }
+        return obj;
     }
 
     private void postAlertNotification(String title, String text) {
@@ -160,26 +284,38 @@ public class UploadForegroundService extends Service {
         String action = intent.getAction();
         if (ACTION_WEB_START.equals(action)) {
             acquireWakeLock();
-            String title = intent.getStringExtra("title");
-            String text = intent.getStringExtra("text");
-            int progress = intent.getIntExtra("progress", 0);
+            activeMode = "web";
+            isPaused = false;
+            isCancelled = false;
+            lastWebTitle = intent.getStringExtra("title") != null ? intent.getStringExtra("title") : "Uploading to TeleDrive Cloud";
+            lastWebText = intent.getStringExtra("text") != null ? intent.getStringExtra("text") : "Preparing upload...";
+            lastWebProgress = intent.getIntExtra("progress", 0);
             startForegroundCompat(buildProgressNotification(
-                    title != null ? title : "Uploading to TeleDrive Cloud",
-                    text != null ? text : "Preparing upload...",
-                    progress,
-                    progress <= 0
+                    lastWebTitle,
+                    lastWebText,
+                    lastWebProgress,
+                    lastWebProgress <= 0,
+                    false
             ));
         } else if (ACTION_WEB_UPDATE.equals(action)) {
-            String title = intent.getStringExtra("title");
-            String text = intent.getStringExtra("text");
-            int progress = intent.getIntExtra("progress", 0);
+            if (!"native".equals(activeMode)) {
+                activeMode = "web";
+            }
+            lastWebTitle = intent.getStringExtra("title") != null ? intent.getStringExtra("title") : "Uploading to TeleDrive Cloud";
+            lastWebText = intent.getStringExtra("text") != null ? intent.getStringExtra("text") : "";
+            lastWebProgress = intent.getIntExtra("progress", 0);
             boolean indet = intent.getBooleanExtra("indeterminate", false);
-            notifManager.notify(NOTIF_ID_ONGOING, buildProgressNotification(
-                    title != null ? title : "Uploading to TeleDrive Cloud",
-                    text != null ? text : "",
-                    progress,
-                    indet
-            ));
+            boolean pausedExtra = intent.getBooleanExtra("isPaused", isPaused);
+            isPaused = pausedExtra;
+            if (pendingNativeJobs.get() <= 0) {
+                notifManager.notify(NOTIF_ID_ONGOING, buildProgressNotification(
+                        lastWebTitle,
+                        lastWebText,
+                        lastWebProgress,
+                        indet,
+                        pausedExtra
+                ));
+            }
         } else if (ACTION_WEB_FINISH.equals(action)) {
             String title = intent.getStringExtra("title");
             String text = intent.getStringExtra("text");
@@ -187,9 +323,125 @@ public class UploadForegroundService extends Service {
                 postAlertNotification(title, text != null ? text : "");
             }
             if (pendingNativeJobs.get() <= 0) {
+                activeMode = "none";
+                isPaused = false;
+                isCancelled = false;
                 releaseWakeLock();
                 stopForeground(true);
                 stopSelf();
+            }
+        } else if (ACTION_PAUSE_UPLOAD.equals(action)) {
+            isPaused = true;
+            if ("web".equals(activeMode)) {
+                notifManager.notify(NOTIF_ID_ONGOING, buildProgressNotification(
+                        lastWebTitle,
+                        lastWebText,
+                        lastWebProgress,
+                        false,
+                        true
+                ));
+                broadcastWebControl("pause");
+            }
+            if (pendingNativeJobs.get() > 0) {
+                for (JSONObject job : activeNativeJobs.values()) {
+                    try {
+                        if ("uploading".equals(job.optString("status"))) {
+                            job.put("status", "paused");
+                            notifManager.notify(NOTIF_ID_ONGOING, buildProgressNotification(
+                                    "Uploading " + job.optString("name", "file"),
+                                    job.optInt("progress", 0) + "%",
+                                    job.optInt("progress", 0),
+                                    false,
+                                    true
+                            ));
+                            broadcastProgress(job);
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        } else if (ACTION_RESUME_UPLOAD.equals(action)) {
+            isPaused = false;
+            synchronized (pauseLock) {
+                pauseLock.notifyAll();
+            }
+            if ("web".equals(activeMode)) {
+                notifManager.notify(NOTIF_ID_ONGOING, buildProgressNotification(
+                        lastWebTitle,
+                        lastWebText,
+                        lastWebProgress,
+                        false,
+                        false
+                ));
+                broadcastWebControl("resume");
+            }
+            if (pendingNativeJobs.get() > 0) {
+                for (JSONObject job : activeNativeJobs.values()) {
+                    try {
+                        if ("paused".equals(job.optString("status"))) {
+                            job.put("status", "uploading");
+                            broadcastProgress(job);
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        } else if (ACTION_CANCEL_UPLOAD.equals(action)) {
+            String targetJobId = intent.getStringExtra("jobId");
+            if (targetJobId != null && !targetJobId.isEmpty()) {
+                cancelledJobIds.add(targetJobId);
+                isPaused = false;
+                synchronized (pauseLock) {
+                    pauseLock.notifyAll();
+                }
+                JSONObject existing = activeNativeJobs.get(targetJobId);
+                if (existing != null) {
+                    updateNativeJobState(
+                            targetJobId,
+                            existing.optString("name", "file"),
+                            existing.optLong("size", 0),
+                            existing.optLong("uploadedBytes", 0),
+                            existing.optInt("progress", 0),
+                            0,
+                            "cancelled",
+                            existing.optString("folderId", ""),
+                            "Cancelled by user"
+                    );
+                }
+            } else {
+                isCancelled = true;
+                isPaused = false;
+                synchronized (pauseLock) {
+                    pauseLock.notifyAll();
+                }
+                if ("web".equals(activeMode)) {
+                    broadcastWebControl("cancel");
+                    if (pendingNativeJobs.get() <= 0) {
+                        activeMode = "none";
+                        releaseWakeLock();
+                        stopForeground(true);
+                        stopSelf();
+                    }
+                }
+                if (pendingNativeJobs.get() > 0) {
+                    for (String jid : new ArrayList<>(activeNativeJobs.keySet())) {
+                        cancelledJobIds.add(jid);
+                        JSONObject existing = activeNativeJobs.get(jid);
+                        if (existing != null) {
+                            updateNativeJobState(
+                                    jid,
+                                    existing.optString("name", "file"),
+                                    existing.optLong("size", 0),
+                                    existing.optLong("uploadedBytes", 0),
+                                    existing.optInt("progress", 0),
+                                    0,
+                                    "cancelled",
+                                    existing.optString("folderId", ""),
+                                    "Cancelled by user"
+                            );
+                        }
+                    }
+                }
             }
         } else if (ACTION_NATIVE_UPLOAD.equals(action)) {
             ArrayList<Uri> uris = intent.getParcelableArrayListExtra("uris");
@@ -205,23 +457,62 @@ public class UploadForegroundService extends Service {
                 return START_NOT_STICKY;
             }
 
+            long now = System.currentTimeMillis();
+            for (String oldKey : new ArrayList<>(recentUriUploads.keySet())) {
+                Long ts = recentUriUploads.get(oldKey);
+                if (ts == null || (now - ts) > SHARE_DEDUP_WINDOW_MS) {
+                    recentUriUploads.remove(oldKey);
+                }
+            }
+
+            ArrayList<Uri> uniqueUris = new ArrayList<>();
+            Set<String> batchSeen = new HashSet<>();
+            for (Uri u : uris) {
+                if (u == null) continue;
+                String key = u.toString();
+                if (!batchSeen.add(key)) continue;
+                Long recentTs = recentUriUploads.get(key);
+                if (recentTs != null && (now - recentTs) < SHARE_DEDUP_WINDOW_MS) {
+                    continue;
+                }
+                recentUriUploads.put(key, now);
+                uniqueUris.add(u);
+            }
+
+            if (uniqueUris.isEmpty()) {
+                if (pendingNativeJobs.get() <= 0) stopSelf();
+                return START_NOT_STICKY;
+            }
+
+            activeMode = "native";
+            isPaused = false;
+            isCancelled = false;
             acquireWakeLock();
             startForegroundCompat(buildProgressNotification(
                     "Uploading to TeleDrive Cloud",
-                    "Starting background upload (" + uris.size() + " file" + (uris.size() > 1 ? "s" : "") + ")...",
+                    "Starting background upload (" + uniqueUris.size() + " file" + (uniqueUris.size() > 1 ? "s" : "") + ")...",
                     0,
-                    true
+                    true,
+                    false
             ));
 
             final String finalBaseUrl = baseUrl.replaceAll("/+$", "");
-            pendingNativeJobs.addAndGet(uris.size());
+            pendingNativeJobs.addAndGet(uniqueUris.size());
 
-            for (Uri uri : uris) {
+            for (Uri uri : uniqueUris) {
+                final String jobId = "native_" + System.currentTimeMillis() + "_" + jobIdSeq.incrementAndGet();
+                MetaInfo preMeta = readUriMetadata(uri);
+                updateNativeJobState(jobId, preMeta.name, preMeta.size, 0, 0, 0, "queued", folderId, null);
+
                 executor.submit(() -> {
                     try {
-                        uploadUriInBackground(uri, folderId, cookies, finalBaseUrl);
+                        uploadUriInBackground(jobId, uri, folderId, cookies, finalBaseUrl, preMeta);
                     } finally {
                         if (pendingNativeJobs.decrementAndGet() <= 0) {
+                            activeMode = "none";
+                            isPaused = false;
+                            isCancelled = false;
+                            cancelledJobIds.clear();
                             releaseWakeLock();
                             stopForeground(true);
                             stopSelf();
@@ -231,41 +522,87 @@ public class UploadForegroundService extends Service {
             }
         }
 
-        return START_REDELIVER_INTENT;
+        return START_NOT_STICKY;
     }
 
-    private void uploadUriInBackground(Uri uri, String folderId, String cookies, String baseUrl) {
-        String fileName = "upload.bin";
-        long fileSize = -1;
+    private static class MetaInfo {
+        String name = "upload.bin";
+        long size = -1;
         String mimeType = "application/octet-stream";
+    }
 
+    private MetaInfo readUriMetadata(Uri uri) {
+        MetaInfo info = new MetaInfo();
         ContentResolver cr = getContentResolver();
         String detectedMime = cr.getType(uri);
         if (detectedMime != null && !detectedMime.isEmpty()) {
-            mimeType = detectedMime;
+            info.mimeType = detectedMime;
         }
-
         try (Cursor cursor = cr.query(uri, null, null, null, null)) {
             if (cursor != null && cursor.moveToFirst()) {
                 int nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
                 int sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE);
                 if (nameIdx != -1) {
                     String n = cursor.getString(nameIdx);
-                    if (n != null && !n.isEmpty()) fileName = n;
+                    if (n != null && !n.isEmpty()) info.name = n;
                 }
                 if (sizeIdx != -1 && !cursor.isNull(sizeIdx)) {
-                    fileSize = cursor.getLong(sizeIdx);
+                    info.size = cursor.getLong(sizeIdx);
                 }
             }
         } catch (Exception ignored) {
         }
+        return info;
+    }
+
+    private void waitIfPausedOrThrowCancelled(
+            String jobId,
+            String fileName,
+            long fileSize,
+            long uploadedBytes,
+            int pct,
+            String statusText,
+            String folderId
+    ) throws CancelledUploadException {
+        if (isCancelled || cancelledJobIds.contains(jobId)) {
+            throw new CancelledUploadException();
+        }
+        while (isPaused) {
+            updateNativeJobState(jobId, fileName, fileSize, uploadedBytes, pct, 0, "paused", folderId, null);
+            notifManager.notify(
+                    NOTIF_ID_ONGOING,
+                    buildProgressNotification("Uploading " + fileName, statusText, pct, false, true)
+            );
+            synchronized (pauseLock) {
+                try {
+                    pauseLock.wait(1000L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new CancelledUploadException();
+                }
+            }
+            if (isCancelled || cancelledJobIds.contains(jobId)) {
+                throw new CancelledUploadException();
+            }
+        }
+    }
+
+    private void uploadUriInBackground(String jobId, Uri uri, String folderId, String cookies, String baseUrl, MetaInfo meta) {
+        String fileName = meta.name;
+        long fileSize = meta.size;
+        String mimeType = meta.mimeType;
+        ContentResolver cr = getContentResolver();
 
         if (fileSize < 0) {
+            updateNativeJobState(jobId, fileName, 0, 0, 0, 0, "error", folderId, "Could not read file size");
             postAlertNotification("Upload Failed", "Could not read file size for " + fileName);
             return;
         }
 
         try {
+            waitIfPausedOrThrowCancelled(jobId, fileName, fileSize, 0, 0, "Waiting...", folderId);
+            updateNativeJobState(jobId, fileName, fileSize, 0, 0, 0, "uploading", folderId, null);
+
             int totalChunks = Math.max(1, (int) Math.ceil((double) fileSize / CHUNK_SIZE));
             String fingerprint = fileName + ":" + fileSize + ":native:" + (folderId != null ? folderId : "root");
 
@@ -312,6 +649,16 @@ public class UploadForegroundService extends Service {
                         continue;
                     }
 
+                    int curPct = fileSize > 0 ? Math.min(99, (int) ((uploadedBytes * 100) / fileSize)) : 0;
+                    String curStatus = String.format(
+                            Locale.US,
+                            "%d%% • %.1f / %.1f MB",
+                            curPct,
+                            uploadedBytes / (1024.0 * 1024.0),
+                            fileSize / (1024.0 * 1024.0)
+                    );
+                    waitIfPausedOrThrowCancelled(jobId, fileName, fileSize, uploadedBytes, curPct, curStatus, folderId);
+
                     postChunkWithRetry(
                             baseUrl + "/api/files/upload/" + uploadId + "/chunk?index=" + chunkIdx,
                             buffer,
@@ -323,6 +670,7 @@ public class UploadForegroundService extends Service {
                     int pct = fileSize > 0 ? Math.min(99, (int) ((uploadedBytes * 100) / fileSize)) : 100;
                     double elapsedSec = Math.max(0.25, (System.currentTimeMillis() - startTime) / 1000.0);
                     double speedMb = (uploadedBytes / (1024.0 * 1024.0)) / elapsedSec;
+                    long speedBps = (long) (uploadedBytes / elapsedSec);
 
                     String statusText = String.format(
                             Locale.US,
@@ -332,24 +680,34 @@ public class UploadForegroundService extends Service {
                             fileSize / (1024.0 * 1024.0),
                             speedMb
                     );
+                    updateNativeJobState(jobId, fileName, fileSize, uploadedBytes, pct, speedBps, "uploading", folderId, null);
                     notifManager.notify(
                             NOTIF_ID_ONGOING,
-                            buildProgressNotification("Uploading " + fileName, statusText, pct, false)
+                            buildProgressNotification("Uploading " + fileName, statusText, pct, false, isPaused)
                     );
                 }
             }
 
+            if (isCancelled || cancelledJobIds.contains(jobId)) {
+                throw new CancelledUploadException();
+            }
+
             notifManager.notify(
                     NOTIF_ID_ONGOING,
-                    buildProgressNotification("Finalizing " + fileName, "Saving to Telegram Cloud...", 100, true)
+                    buildProgressNotification("Finalizing " + fileName, "Saving to Telegram Cloud...", 100, true, false)
             );
             postJson(baseUrl + "/api/files/upload/" + uploadId + "/complete", "{}", cookies);
 
+            updateNativeJobState(jobId, fileName, fileSize, fileSize, 100, 0, "done", folderId, null);
             postAlertNotification("Upload Complete ✓", fileName + " saved to TeleDrive Cloud");
             Intent broadcast = new Intent(ACTION_BROADCAST_DONE);
             broadcast.setPackage(getPackageName());
             sendBroadcast(broadcast);
+        } catch (CancelledUploadException ce) {
+            updateNativeJobState(jobId, fileName, fileSize, 0, 0, 0, "cancelled", folderId, "Cancelled");
+            postAlertNotification("Upload Cancelled", fileName + " upload cancelled");
         } catch (Exception e) {
+            updateNativeJobState(jobId, fileName, fileSize, 0, 0, 0, "error", folderId, e.getMessage());
             postAlertNotification("Upload Failed", fileName + ": " + (e.getMessage() != null ? e.getMessage() : "Error"));
         }
     }

@@ -13,6 +13,7 @@ import {
   Captions,
   RotateCcw,
   RotateCw as ForwardIcon,
+  Settings,
 } from 'lucide-react';
 import { formatBytes, formatDuration, getFileKind } from '../../utils/format';
 
@@ -65,7 +66,17 @@ export default function MediaPlayerModal({
   const [subtitleUrl, setSubtitleUrl] = useState(null);
   const [subtitleLabel, setSubtitleLabel] = useState('');
   const [resumedFrom, setResumedFrom] = useState(0);
+  const [streamChunkMb, setStreamChunkMb] = useState(() => {
+    try {
+      return localStorage.getItem('td_stream_chunk_mb') || '4';
+    } catch {
+      return '4';
+    }
+  });
+  const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
+  const [nativeResLabel, setNativeResLabel] = useState('');
   const didResumeRef = useRef(false);
+  const pendingSeekRef = useRef(null);
   const lastSaveRef = useRef(0);
 
   useEffect(() => {
@@ -74,7 +85,10 @@ export default function MediaPlayerModal({
     setRetryKey(0);
     setPlaybackRate(1);
     setResumedFrom(0);
+    setNativeResLabel('');
+    setQualityMenuOpen(false);
     didResumeRef.current = false;
+    pendingSeekRef.current = null;
     lastSaveRef.current = 0;
     return () => {
       if (subtitleUrl) URL.revokeObjectURL(subtitleUrl);
@@ -123,10 +137,32 @@ export default function MediaPlayerModal({
     !isHtml && (file.mime_type?.startsWith('text/') || /\.(txt|md|json|csv|log)$/i.test(file.name));
 
   const baseStream = streamUrlOverride || `/api/stream/${file.id}`;
-  const streamUrl = retryKey
-    ? `${baseStream}${baseStream.includes('?') ? '&' : '?'}r=${retryKey}`
+  const streamParams = [];
+  if (kind === 'video') streamParams.push(`chunkMb=${streamChunkMb}`);
+  if (retryKey) streamParams.push(`r=${retryKey}`);
+  const streamUrl = streamParams.length
+    ? `${baseStream}${baseStream.includes('?') ? '&' : '?'}${streamParams.join('&')}`
     : baseStream;
   const downloadUrl = downloadUrlOverride || `/api/download/${file.id}`;
+
+  const handleSelectStreamMode = (nextMb) => {
+    const v = videoRef.current;
+    if (v) {
+      pendingSeekRef.current = {
+        time: Number.isFinite(v.currentTime) ? v.currentTime : 0,
+        paused: v.paused,
+      };
+    }
+    try {
+      localStorage.setItem('td_stream_chunk_mb', nextMb);
+    } catch {
+      // ignore storage quota errors
+    }
+    setStreamChunkMb(nextMb);
+    setBuffering(true);
+    setLoadError(false);
+    setQualityMenuOpen(false);
+  };
 
   const handleSpeedChange = (rate) => {
     setPlaybackRate(rate);
@@ -195,6 +231,11 @@ export default function MediaPlayerModal({
           <span className="px-2 py-0.5 rounded bg-blue-600/20 text-blue-400 text-[10px] font-bold uppercase shrink-0">
             {isPdf ? 'PDF' : isHtml ? 'HTML' : kind}
           </span>
+          {nativeResLabel && (
+            <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-bold shrink-0">
+              {nativeResLabel}
+            </span>
+          )}
           <h3 className="text-xs sm:text-sm font-semibold text-white truncate">{file.name}</h3>
         </div>
 
@@ -267,15 +308,34 @@ export default function MediaPlayerModal({
 
               <video
                 ref={videoRef}
-                key={retryKey}
+                key={`${retryKey}-${streamChunkMb}`}
                 controls
                 autoPlay
+                preload="auto"
                 playsInline
                 crossOrigin="anonymous"
                 src={streamUrl}
                 onLoadedMetadata={(e) => {
                   const v = e.currentTarget;
                   v.playbackRate = playbackRate;
+                  const h = v.videoHeight || 0;
+                  if (h >= 2160) setNativeResLabel('4K UHD');
+                  else if (h >= 1440) setNativeResLabel('2K QHD');
+                  else if (h >= 1080) setNativeResLabel('1080p HD');
+                  else if (h >= 720) setNativeResLabel('720p HD');
+                  else if (h >= 480) setNativeResLabel('480p');
+                  else if (h > 0) setNativeResLabel(`${h}p`);
+
+                  if (pendingSeekRef.current) {
+                    const target = pendingSeekRef.current;
+                    pendingSeekRef.current = null;
+                    if (target.time > 0 && (!v.duration || target.time < v.duration)) {
+                      v.currentTime = target.time;
+                    }
+                    if (!target.paused) v.play().catch(() => {});
+                    return;
+                  }
+
                   if (!didResumeRef.current) {
                     didResumeRef.current = true;
                     const saved = getSavedPosition(file.id);
@@ -355,7 +415,49 @@ export default function MediaPlayerModal({
                 </div>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 relative">
+                <div className="relative">
+                  <button
+                    onClick={() => setQualityMenuOpen((v) => !v)}
+                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold inline-flex items-center gap-1.5"
+                    title="Stream Buffer / Quality Settings"
+                  >
+                    <Settings className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>
+                      {streamChunkMb === '1'
+                        ? 'Data Saver'
+                        : streamChunkMb === '8'
+                        ? 'Fast 4K'
+                        : 'Auto Buffer'}
+                    </span>
+                  </button>
+                  {qualityMenuOpen && (
+                    <div className="absolute right-0 bottom-11 z-30 w-64 rounded-xl bg-slate-900 border border-slate-700 shadow-2xl p-2 space-y-1">
+                      <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400 flex items-center justify-between">
+                        <span>Stream Mode</span>
+                        {nativeResLabel && <span className="text-emerald-400">{nativeResLabel} Source</span>}
+                      </div>
+                      {[
+                        { id: '4', title: 'Auto (Balanced 4 MB)', desc: 'Best for smooth Wi-Fi & 4G playback' },
+                        { id: '1', title: 'Data Saver (1 MB Low Buffer)', desc: 'Fastest start on slow mobile data' },
+                        { id: '8', title: 'Fast 4K Direct (8 MB)', desc: 'Pre-buffers large windows for 1080p/4K' },
+                      ].map((opt) => (
+                        <button
+                          key={opt.id}
+                          onClick={() => handleSelectStreamMode(opt.id)}
+                          className={`w-full text-left px-2.5 py-2 rounded-lg transition ${
+                            streamChunkMb === opt.id
+                              ? 'bg-blue-600/20 border border-blue-500/40 text-white'
+                              : 'hover:bg-slate-800 text-slate-300'
+                          }`}
+                        >
+                          <div className="text-xs font-semibold">{opt.title}</div>
+                          <div className="text-[10px] text-slate-400">{opt.desc}</div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
                 <input
                   ref={subInputRef}
                   type="file"

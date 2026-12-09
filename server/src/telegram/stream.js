@@ -1,10 +1,83 @@
 const fs = require('fs');
 const bigInt = require('big-integer');
-const { Api } = require('telegram');
+const { Api, errors } = require('telegram');
 const { getClientForUser, resolveEntityWithFallback } = require('./manager');
 
-const DEFAULT_CHUNK_WINDOW = 2 * 1024 * 1024; // 2 MB partial stream window per request
+const DEFAULT_CHUNK_MB = 4;
 const PART_SIZE = 512 * 1024; // 512 KB aligned MTProto part size (divisible by 4096)
+const PREFETCH_CONCURRENCY = 2; // 2 concurrent 512 KB part fetches per stream
+const STREAM_META_TTL_MS = 60 * 1000;
+
+const streamMetaCache = new Map(); // fileId -> { msg, cachedAt }
+
+function resolveStreamWindowBytes(req) {
+  const raw = Number(req.query?.chunkMb);
+  const mb = Number.isFinite(raw) && raw > 0 ? Math.min(8, Math.max(1, Math.round(raw))) : DEFAULT_CHUNK_MB;
+  return mb * 1024 * 1024;
+}
+
+async function getTelegramMessageCached(client, file, forceRefresh = false) {
+  const cacheKey = String(file.id || `${file.tg_chat_id}:${file.tg_message_id}`);
+  if (!forceRefresh) {
+    const cached = streamMetaCache.get(cacheKey);
+    if (cached && Date.now() - cached.cachedAt < STREAM_META_TTL_MS) {
+      return { msg: cached.msg, fromCache: true };
+    }
+  } else {
+    streamMetaCache.delete(cacheKey);
+  }
+
+  const entity = await resolveEntityWithFallback(client, file.tg_chat_id, file.tg_channel_username);
+  const messages = await client.getMessages(entity, { ids: [Number(file.tg_message_id)] });
+  const msg = messages?.[0] || null;
+  if (msg && msg.media) {
+    streamMetaCache.set(cacheKey, { msg, cachedAt: Date.now() });
+  }
+  return { msg, fromCache: false };
+}
+
+function isFileRefError(err) {
+  const msg = String(err?.errorMessage || err?.message || '');
+  return msg.includes('FILE_REFERENCE_EXPIRED') || msg.includes('FILEREF_UPGRADE_NEEDED');
+}
+
+function buildDocLocation(doc) {
+  return new Api.InputDocumentFileLocation({
+    id: doc.id,
+    accessHash: doc.accessHash,
+    fileReference: doc.fileReference,
+    thumbSize: '',
+  });
+}
+
+async function fetchMtprotoPart(client, docState, offsetBytes, timedOutBefore = false) {
+  const sender = await client.getSender(docState.dcId);
+  const request = new Api.upload.GetFile({
+    location: docState.location,
+    offset: bigInt(offsetBytes),
+    limit: PART_SIZE,
+  });
+
+  try {
+    const result = await client.invokeWithSender(request, sender);
+    if (result instanceof Api.upload.FileCdnRedirect) {
+      const err = new Error('CDN redirect encountered');
+      err.isCdnRedirect = true;
+      throw err;
+    }
+    return Buffer.isBuffer(result.bytes) ? result.bytes : Buffer.from(result.bytes || []);
+  } catch (err) {
+    if (err?.errorMessage === 'TIMEOUT' && !timedOutBefore) {
+      await new Promise((r) => setTimeout(r, 800));
+      return fetchMtprotoPart(client, docState, offsetBytes, true);
+    }
+    if ((errors?.FileMigrateError && err instanceof errors.FileMigrateError) || err?.newDc) {
+      docState.dcId = err.newDc;
+      return fetchMtprotoPart(client, docState, offsetBytes, timedOutBefore);
+    }
+    throw err;
+  }
+}
 
 function parseRangeHeader(rangeHeader, totalSize) {
   if (!rangeHeader || !rangeHeader.startsWith('bytes=')) return null;
@@ -80,16 +153,18 @@ async function streamFileResponse(req, res, file, { download = false } = {}) {
   }
 
   let msg;
+  let metaFromCache = false;
   try {
-    const entity = await resolveEntityWithFallback(client, file.tg_chat_id, file.tg_channel_username);
-    const messages = await client.getMessages(entity, { ids: [Number(file.tg_message_id)] });
-    msg = messages?.[0];
+    const fetched = await getTelegramMessageCached(client, file, false);
+    msg = fetched.msg;
+    metaFromCache = fetched.fromCache;
   } catch (err) {
     console.error('[Stream] Failed to fetch Telegram message:', err.message);
     return res.status(502).json({ error: 'Unable to fetch media from Telegram' });
   }
 
   if (!msg || !msg.media) {
+    streamMetaCache.delete(String(file.id || `${file.tg_chat_id}:${file.tg_message_id}`));
     return res.status(404).json({ error: 'Media message no longer exists on Telegram' });
   }
 
@@ -133,11 +208,12 @@ async function streamFileResponse(req, res, file, { download = false } = {}) {
   }
 
   // Case B: Telegram Document (Videos, Audio, PDFs, HTML, Archives, Uncompressed Images)
-  const doc = msg.media.document;
+  let doc = msg.media.document;
   if (!doc) {
     return res.status(404).json({ error: 'Unsupported Telegram media type' });
   }
 
+  const streamWindowBytes = resolveStreamWindowBytes(req);
   const actualTotalSize = Number(doc.size?.toString?.() || doc.size || file.size || 0);
   const range = parseRangeHeader(req.headers.range, actualTotalSize);
   if (range?.invalid) {
@@ -152,7 +228,7 @@ async function streamFileResponse(req, res, file, { download = false } = {}) {
     start = range.start;
     end = range.hasExplicitEnd
       ? Math.min(range.end, actualTotalSize - 1)
-      : Math.min(start + DEFAULT_CHUNK_WINDOW - 1, actualTotalSize - 1);
+      : Math.min(start + streamWindowBytes - 1, actualTotalSize - 1);
     statusCode = 206;
   }
 
@@ -167,38 +243,62 @@ async function streamFileResponse(req, res, file, { download = false } = {}) {
     return res.end();
   }
 
-  const inputLocation = new Api.InputDocumentFileLocation({
-    id: doc.id,
-    accessHash: doc.accessHash,
-    fileReference: doc.fileReference,
-    thumbSize: '',
-  });
+  const docState = {
+    dcId: doc.dcId,
+    location: buildDocLocation(doc),
+  };
 
   const alignedOffset = Math.floor(start / PART_SIZE) * PART_SIZE;
   let skipBytes = start - alignedOffset;
   const totalNeeded = contentLength + skipBytes;
   const chunkCount = Math.max(1, Math.ceil(totalNeeded / PART_SIZE));
 
-  let iter;
-  let firstChunk;
-  try {
-    // GramJS iterDownload takes ONE single options object!
-    iter = client.iterDownload({
-      file: inputLocation,
-      dcId: doc.dcId,
-      offset: bigInt(alignedOffset),
-      requestSize: PART_SIZE,
-      chunkSize: PART_SIZE,
-      limit: chunkCount,
-      fileSize: bigInt(actualTotalSize),
-    })[Symbol.asyncIterator]();
+  // Fetch first part (+ start prefetching next part in parallel) BEFORE sending headers
+  let firstChunk = null;
+  let useLegacyIter = false;
+  let iter = null;
 
-    // Fetch first chunk BEFORE sending headers so errors return proper 502 instead of 0-byte stalled downloads
-    const first = await iter.next();
-    if (first.done || !first.value) {
+  try {
+    try {
+      firstChunk = await fetchMtprotoPart(client, docState, alignedOffset);
+    } catch (firstErr) {
+      if (metaFromCache && isFileRefError(firstErr)) {
+        const refreshed = await getTelegramMessageCached(client, file, true);
+        if (refreshed.msg?.media?.document) {
+          doc = refreshed.msg.media.document;
+          docState.dcId = doc.dcId;
+          docState.location = buildDocLocation(doc);
+          firstChunk = await fetchMtprotoPart(client, docState, alignedOffset);
+        } else {
+          throw firstErr;
+        }
+      } else if (firstErr?.isCdnRedirect) {
+        useLegacyIter = true;
+      } else {
+        throw firstErr;
+      }
+    }
+
+    if (useLegacyIter) {
+      iter = client.iterDownload({
+        file: docState.location,
+        dcId: docState.dcId,
+        offset: bigInt(alignedOffset),
+        requestSize: PART_SIZE,
+        chunkSize: PART_SIZE,
+        limit: chunkCount,
+        fileSize: bigInt(actualTotalSize),
+      })[Symbol.asyncIterator]();
+      const first = await iter.next();
+      if (first.done || !first.value) {
+        return res.status(404).json({ error: 'Empty stream returned from Telegram' });
+      }
+      firstChunk = Buffer.isBuffer(first.value) ? first.value : Buffer.from(first.value);
+    }
+
+    if (!firstChunk || firstChunk.length === 0) {
       return res.status(404).json({ error: 'Empty stream returned from Telegram' });
     }
-    firstChunk = first.value;
   } catch (err) {
     console.error('[Stream] Failed to start MTProto download:', err.message);
     return res.status(502).json({ error: err.message || 'Failed to stream from Telegram' });
@@ -222,7 +322,7 @@ async function streamFileResponse(req, res, file, { download = false } = {}) {
 
   req.on('close', () => {
     aborted = true;
-    iter.return?.().catch(() => {});
+    iter?.return?.().catch(() => {});
   });
 
   const writeBuffer = async (rawChunk) => {
@@ -248,12 +348,39 @@ async function streamFileResponse(req, res, file, { download = false } = {}) {
   };
 
   try {
-    await writeBuffer(firstChunk);
+    if (useLegacyIter) {
+      await writeBuffer(firstChunk);
+      while (!aborted && !res.writableEnded && remaining > 0) {
+        const next = await iter.next();
+        if (next.done || !next.value) break;
+        await writeBuffer(next.value);
+      }
+    } else {
+      const prefetchMap = new Map();
+      const scheduleAhead = (startIdx) => {
+        for (let offsetIdx = 0; offsetIdx < PREFETCH_CONCURRENCY; offsetIdx += 1) {
+          const targetIdx = startIdx + offsetIdx;
+          if (targetIdx >= chunkCount || prefetchMap.has(targetIdx) || aborted) continue;
+          const partOffset = alignedOffset + targetIdx * PART_SIZE;
+          const partPromise = fetchMtprotoPart(client, docState, partOffset);
+          // Prevent UnhandledPromiseRejection if stream aborts before this prefetched chunk is awaited
+          partPromise.catch(() => {});
+          prefetchMap.set(targetIdx, partPromise);
+        }
+      };
 
-    while (!aborted && !res.writableEnded && remaining > 0) {
-      const next = await iter.next();
-      if (next.done || !next.value) break;
-      await writeBuffer(next.value);
+      // Begin prefetching parts 1..PREFETCH_CONCURRENCY while writing part 0
+      scheduleAhead(1);
+      await writeBuffer(firstChunk);
+
+      for (let idx = 1; idx < chunkCount && !aborted && !res.writableEnded && remaining > 0; idx += 1) {
+        scheduleAhead(idx + 1);
+        const promise = prefetchMap.get(idx);
+        prefetchMap.delete(idx);
+        const chunkBuf = await promise;
+        if (!chunkBuf || chunkBuf.length === 0) break;
+        await writeBuffer(chunkBuf);
+      }
     }
 
     if (!res.writableEnded) {
