@@ -4,14 +4,20 @@ import { useToast } from './ToastContext';
 
 const UploadContext = createContext(null);
 
-const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB per chunk
+const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB = 8 * 512 KB (aligned to Telegram MTProto part size)
+const CHUNK_CONCURRENCY = 2;
+const MAX_CONCURRENT_FILES = 2;
+const MAX_CHUNK_RETRIES = 4;
 
 export function UploadProvider({ children }) {
   const { showToast } = useToast();
   const [queue, setQueue] = useState([]);
   const [isModalOpen, setIsModalOpen] = useState(false);
+
   const listenersRef = useRef(new Set());
   const cancelledRef = useRef(new Set());
+  const pendingTasksRef = useRef([]);
+  const runningCountRef = useRef(0);
 
   const subscribeComplete = useCallback((fn) => {
     listenersRef.current.add(fn);
@@ -37,6 +43,7 @@ export function UploadProvider({ children }) {
       const xhr = new XMLHttpRequest();
       xhr.open('POST', `/api/files/upload/${uploadId}/chunk?index=${chunkIndex}`);
       xhr.withCredentials = true;
+      xhr.timeout = 120000;
       xhr.setRequestHeader('Content-Type', 'application/octet-stream');
       xhr.upload.onprogress = (e) => {
         if (e.lengthComputable && onProgress) onProgress(e.loaded);
@@ -53,8 +60,31 @@ export function UploadProvider({ children }) {
         }
       };
       xhr.onerror = () => reject(new Error('Network error during chunk upload'));
+      xhr.ontimeout = () => reject(new Error('Chunk upload timed out'));
       xhr.send(blob);
     });
+  };
+
+  const uploadChunkWithRetry = async (localId, uploadId, chunkIndex, blob, onProgress) => {
+    let attempt = 0;
+    while (true) {
+      if (cancelledRef.current.has(localId)) {
+        throw new Error('Cancelled');
+      }
+      try {
+        return await uploadSingleChunk(uploadId, chunkIndex, blob, onProgress);
+      } catch (err) {
+        attempt += 1;
+        if (attempt > MAX_CHUNK_RETRIES || cancelledRef.current.has(localId)) {
+          throw err;
+        }
+        onProgress(0);
+        updateJob(localId, {
+          phase: `Retrying chunk ${chunkIndex + 1} (${attempt}/${MAX_CHUNK_RETRIES})...`,
+        });
+        await new Promise((r) => setTimeout(r, Math.min(6000, 1000 * attempt)));
+      }
+    }
   };
 
   const processFile = useCallback(
@@ -63,6 +93,7 @@ export function UploadProvider({ children }) {
       let uploadId = null;
 
       try {
+        updateJob(localId, { phase: 'Initializing Cloud Stream' });
         const initRes = await apiFetch('/files/upload/init', {
           method: 'POST',
           body: {
@@ -71,49 +102,69 @@ export function UploadProvider({ children }) {
             size: file.size,
             mimeType: file.type || 'application/octet-stream',
             totalChunks,
+            chunkSize: CHUNK_SIZE,
           },
         });
         uploadId = initRes.uploadId;
-        updateJob(localId, { uploadId, phase: 'Uploading to Server' });
+        updateJob(localId, { uploadId, phase: 'Uploading directly to Cloud' });
 
         const startTime = Date.now();
-        let uploadedBase = 0;
+        const chunkBytes = new Map();
 
-        for (let idx = 0; idx < totalChunks; idx++) {
-          if (cancelledRef.current.has(localId)) {
-            await apiFetch(`/files/upload/${uploadId}`, { method: 'DELETE' }).catch(() => {});
-            return;
-          }
-          const start = idx * CHUNK_SIZE;
-          const end = Math.min(file.size, start + CHUNK_SIZE);
-          const slice = file.slice(start, end);
+        const reportProgress = () => {
+          let totalUploaded = 0;
+          for (const v of chunkBytes.values()) totalUploaded += v;
+          totalUploaded = Math.min(file.size, totalUploaded);
 
-          await uploadSingleChunk(uploadId, idx, slice, (loadedInChunk) => {
-            const totalUploaded = uploadedBase + loadedInChunk;
-            const elapsedSec = Math.max(0.2, (Date.now() - startTime) / 1000);
-            const speedBps = totalUploaded / elapsedSec;
-            const pct = file.size > 0 ? Math.min(100, Math.round((totalUploaded / file.size) * 100)) : 100;
-            const remainingBytes = Math.max(0, file.size - totalUploaded);
-            const etaSec = speedBps > 0 ? Math.round(remainingBytes / speedBps) : 0;
+          const elapsedSec = Math.max(0.25, (Date.now() - startTime) / 1000);
+          const speedBps = totalUploaded / elapsedSec;
+          const pct = file.size > 0 ? Math.min(99, Math.round((totalUploaded / file.size) * 100)) : 100;
+          const remainingBytes = Math.max(0, file.size - totalUploaded);
+          const etaSec = speedBps > 0 ? Math.round(remainingBytes / speedBps) : 0;
 
-            updateJob(localId, {
-              uploadedBytes: totalUploaded,
-              percent: pct,
-              speedBps,
-              etaSec,
-            });
-          });
-
-          uploadedBase = end;
           updateJob(localId, {
-            uploadedBytes: uploadedBase,
-            percent: file.size > 0 ? Math.round((uploadedBase / file.size) * 100) : 100,
+            uploadedBytes: totalUploaded,
+            percent: pct,
+            speedBps,
+            etaSec,
           });
+        };
+
+        let nextChunkIdx = 0;
+        const worker = async () => {
+          while (true) {
+            if (cancelledRef.current.has(localId)) return;
+            const idx = nextChunkIdx;
+            nextChunkIdx += 1;
+            if (idx >= totalChunks) return;
+
+            const start = idx * CHUNK_SIZE;
+            const end = Math.min(file.size, start + CHUNK_SIZE);
+            const slice = file.slice(start, end);
+
+            await uploadChunkWithRetry(localId, uploadId, idx, slice, (loaded) => {
+              chunkBytes.set(idx, loaded);
+              reportProgress();
+            });
+            chunkBytes.set(idx, end - start);
+            reportProgress();
+          }
+        };
+
+        const workers = Array.from({ length: Math.min(CHUNK_CONCURRENCY, totalChunks) }, () => worker());
+        await Promise.all(workers);
+
+        if (cancelledRef.current.has(localId)) {
+          await apiFetch(`/files/upload/${uploadId}`, { method: 'DELETE' }).catch(() => {});
+          return;
         }
 
-        if (cancelledRef.current.has(localId)) return;
+        updateJob(localId, {
+          phase: 'Finalizing Cloud Message',
+          percent: 100,
+          uploadedBytes: file.size,
+        });
 
-        updateJob(localId, { phase: 'Syncing to TeleDrive Cloud', percent: 100, cloudPercent: 5 });
         const compRes = await apiFetch(`/files/upload/${uploadId}/complete`, { method: 'POST' });
 
         if (compRes.status === 'done') {
@@ -123,10 +174,10 @@ export function UploadProvider({ children }) {
           return;
         }
 
-        // Poll until Telegram MTProto transfer finishes
+        // Poll if finalizing asynchronously
         let done = false;
         while (!done && !cancelledRef.current.has(localId)) {
-          await new Promise((r) => setTimeout(r, 900));
+          await new Promise((r) => setTimeout(r, 800));
           const st = await apiFetch(`/files/upload/${uploadId}/status`);
           if (st.status === 'done') {
             done = true;
@@ -135,38 +186,47 @@ export function UploadProvider({ children }) {
             showToast(`${file.name} uploaded to TeleDrive Cloud`, 'success');
           } else if (st.status === 'error') {
             throw new Error(st.error || 'Cloud transfer failed');
-          } else {
-            updateJob(localId, {
-              phase: `Syncing to TeleDrive Cloud (${st.tgProgress || 0}%)`,
-              cloudPercent: st.tgProgress || 0,
-            });
           }
         }
       } catch (err) {
+        if (uploadId && cancelledRef.current.has(localId)) {
+          await apiFetch(`/files/upload/${uploadId}`, { method: 'DELETE' }).catch(() => {});
+        }
         if (!cancelledRef.current.has(localId)) {
           updateJob(localId, { status: 'error', phase: err.message || 'Upload failed', error: err.message });
-          showToast(`Upload failed: ${err.message}`, 'error');
+          showToast(`Upload failed (${file.name}): ${err.message}`, 'error');
         }
       }
     },
     [notifyComplete, showToast, updateJob]
   );
 
-  const startUploads = useCallback(
-    (fileList, folderId = null) => {
-      const files = Array.from(fileList || []);
-      if (files.length === 0) return;
+  const pumpQueue = useCallback(() => {
+    while (runningCountRef.current < MAX_CONCURRENT_FILES && pendingTasksRef.current.length > 0) {
+      const task = pendingTasksRef.current.shift();
+      if (!task || cancelledRef.current.has(task.localId)) continue;
+      runningCountRef.current += 1;
+      processFile(task.localId, task.file, task.folderId).finally(() => {
+        runningCountRef.current = Math.max(0, runningCountRef.current - 1);
+        pumpQueue();
+      });
+    }
+  }, [processFile]);
 
-      const newJobs = files.map((file) => ({
+  const enqueueItems = useCallback(
+    (items) => {
+      if (!items.length) return;
+      const newJobs = items.map(({ file, folderId, displayPath }) => ({
         localId: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         name: file.name,
+        displayPath: displayPath || file.name,
         size: file.size,
         uploadedBytes: 0,
         percent: 0,
         cloudPercent: 0,
         speedBps: 0,
         etaSec: 0,
-        status: 'uploading', // uploading | done | error | cancelled
+        status: 'uploading',
         phase: 'Queued',
         error: null,
         uploadId: null,
@@ -175,15 +235,82 @@ export function UploadProvider({ children }) {
 
       setQueue((prev) => [...newJobs, ...prev]);
       newJobs.forEach((job, idx) => {
-        processFile(job.localId, files[idx], folderId);
+        pendingTasksRef.current.push({
+          localId: job.localId,
+          file: items[idx].file,
+          folderId: items[idx].folderId,
+        });
       });
+      pumpQueue();
     },
-    [processFile]
+    [pumpQueue]
+  );
+
+  const startUploads = useCallback(
+    (fileList, folderId = null) => {
+      const files = Array.from(fileList || []);
+      if (files.length === 0) return;
+      enqueueItems(files.map((file) => ({ file, folderId: folderId || null, displayPath: file.name })));
+    },
+    [enqueueItems]
+  );
+
+  // Full Folder Upload (creates nested subfolders top-down then queues all files)
+  const startFolderUpload = useCallback(
+    async (fileList, rootParentFolderId = null) => {
+      const files = Array.from(fileList || []);
+      if (files.length === 0) return;
+
+      const folderCache = new Map(); // relativeDirPath -> folderId
+      folderCache.set('', rootParentFolderId || null);
+
+      const getOrCreateFolderPath = async (dirPath) => {
+        if (!dirPath) return rootParentFolderId || null;
+        if (folderCache.has(dirPath)) return folderCache.get(dirPath);
+
+        const parts = dirPath.split('/').filter(Boolean);
+        let currentPath = '';
+        let parentId = rootParentFolderId || null;
+
+        for (const segment of parts) {
+          currentPath = currentPath ? `${currentPath}/${segment}` : segment;
+          if (folderCache.has(currentPath)) {
+            parentId = folderCache.get(currentPath);
+            continue;
+          }
+          const created = await apiFetch('/folders', {
+            method: 'POST',
+            body: { name: segment, color: '#2563eb', parentId },
+          });
+          parentId = created.folder.id;
+          folderCache.set(currentPath, parentId);
+        }
+        return parentId;
+      };
+
+      try {
+        showToast(`Preparing ${files.length} files from folder...`, 'info');
+        const items = [];
+        for (const file of files) {
+          const relPath = file._relativePath || file.webkitRelativePath || file.name;
+          const lastSlash = relPath.lastIndexOf('/');
+          const dirPath = lastSlash > 0 ? relPath.slice(0, lastSlash) : '';
+          const targetFolderId = await getOrCreateFolderPath(dirPath);
+          items.push({ file, folderId: targetFolderId, displayPath: relPath });
+        }
+        notifyComplete(null); // refresh folders in workspace right away
+        enqueueItems(items);
+      } catch (err) {
+        showToast(err.message || 'Failed to prepare folder upload', 'error');
+      }
+    },
+    [enqueueItems, notifyComplete, showToast]
   );
 
   const cancelJob = useCallback(
     async (localId) => {
       cancelledRef.current.add(localId);
+      pendingTasksRef.current = pendingTasksRef.current.filter((t) => t.localId !== localId);
       const target = queue.find((j) => j.localId === localId);
       if (target?.uploadId) {
         await apiFetch(`/files/upload/${target.uploadId}`, { method: 'DELETE' }).catch(() => {});
@@ -195,6 +322,7 @@ export function UploadProvider({ children }) {
 
   const cancelAll = useCallback(async () => {
     const active = queue.filter((j) => j.status === 'uploading');
+    pendingTasksRef.current = [];
     for (const j of active) {
       cancelledRef.current.add(j.localId);
       if (j.uploadId) {
@@ -218,6 +346,7 @@ export function UploadProvider({ children }) {
         isModalOpen,
         setIsModalOpen,
         startUploads,
+        startFolderUpload,
         cancelJob,
         cancelAll,
         clearCompleted,

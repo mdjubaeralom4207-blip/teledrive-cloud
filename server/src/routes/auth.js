@@ -38,6 +38,8 @@ function sanitizeUser(u) {
     tgPhone: u.tg_phone || null,
     tgConnected: Boolean(u.tg_username || u.tg_connected_at),
     tgConnectedAt: u.tg_connected_at || null,
+    tgStorageChatId: u.tg_storage_chat_id || 'me',
+    tgStorageChatTitle: u.tg_storage_chat_title || 'Saved Messages',
     createdAt: u.created_at,
   };
 }

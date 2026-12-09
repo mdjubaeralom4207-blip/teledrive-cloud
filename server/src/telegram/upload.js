@@ -3,46 +3,119 @@ const os = require('os');
 const path = require('path');
 const { v4: uuidv4 } = require('uuid');
 const mime = require('mime-types');
+const { Api } = require('telegram');
+const { readBigIntFromBuffer, generateRandomBytes, sleep } = require('telegram/Helpers');
+const { FloodWaitError } = require('telegram/errors');
 const { TELEGRAM_CHANNEL_ID } = require('../config');
 const { getDb } = require('../db');
 const { generateToken } = require('../crypto');
-const { getClientForUser } = require('./manager');
+const { getClientForUser, resolveEntityWithFallback } = require('./manager');
 
 const TMP_DIR = path.join(os.tmpdir(), 'teledrive-uploads');
 const LOCAL_STORAGE_DIR = path.resolve(__dirname, '../../data/uploads');
 fs.mkdirSync(TMP_DIR, { recursive: true });
 fs.mkdirSync(LOCAL_STORAGE_DIR, { recursive: true });
 
+const TG_PART_SIZE = 512 * 1024; // 512 KB per MTProto part
+const DEFAULT_HTTP_CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB (8 * 512 KB)
+const LARGE_FILE_THRESHOLD = 10 * 1024 * 1024; // 10 MB
+const MTPROTO_PART_WORKERS = 4;
+
 const uploadJobs = new Map();
+
+// Periodically prune finished/errored jobs older than 30 minutes
+setInterval(() => {
+  const cutoff = Date.now() - 30 * 60 * 1000;
+  for (const [id, job] of uploadJobs.entries()) {
+    if (job.status !== 'uploading' && job.status !== 'finalizing' && job.createdAt < cutoff) {
+      uploadJobs.delete(id);
+    }
+  }
+}, 5 * 60 * 1000).unref();
 
 function sanitizeFileName(name) {
   return String(name || 'file').replace(/[\\/:*?"<>|]/g, '_').slice(0, 180) || 'file';
 }
 
-function initUpload({ userId, folderId, name, size, mimeType, totalChunks }) {
+async function resolveUserTargetChatId(userId) {
+  const db = getDb();
+  const res = await db.execute({
+    sql: 'SELECT tg_storage_chat_id FROM users WHERE id = ?',
+    args: [userId],
+  });
+  const saved = res.rows[0]?.tg_storage_chat_id;
+  if (saved && saved.trim()) return saved.trim();
+  if (TELEGRAM_CHANNEL_ID) return TELEGRAM_CHANNEL_ID;
+  return 'me';
+}
+
+async function initUpload({ userId, folderId, name, size, mimeType, totalChunks, chunkSize }) {
   const MAX_SIZE = 2 * 1024 * 1024 * 1024; // 2 GB
-  if (size > MAX_SIZE) {
+  const numSize = Number(size) || 0;
+  if (numSize > MAX_SIZE) {
     throw new Error('File exceeds the 2.0 GB single-file limit');
   }
+
   const uploadId = uuidv4();
   const safeName = sanitizeFileName(name);
   const resolvedMime = mimeType || mime.lookup(safeName) || 'application/octet-stream';
-  const tempPath = path.join(TMP_DIR, `${uploadId}-${safeName}`);
+  const effectiveChunkSize = Number(chunkSize) || DEFAULT_HTTP_CHUNK_SIZE;
 
-  // Create empty temp file
-  fs.writeFileSync(tempPath, Buffer.alloc(0));
+  const client = await getClientForUser(userId);
+  const canStreamDirect = Boolean(client) && numSize > 0 && effectiveChunkSize % TG_PART_SIZE === 0;
+
+  if (canStreamDirect) {
+    const fileId = readBigIntFromBuffer(generateRandomBytes(8), true, true);
+    const totalParts = Math.max(1, Math.ceil(numSize / TG_PART_SIZE));
+    const isLarge = numSize > LARGE_FILE_THRESHOLD;
+    const partsPerHttpChunk = Math.max(1, Math.round(effectiveChunkSize / TG_PART_SIZE));
+    const targetChatId = await resolveUserTargetChatId(userId);
+
+    const job = {
+      uploadId,
+      mode: 'telegram_direct',
+      userId,
+      folderId: folderId || null,
+      name: safeName,
+      size: numSize,
+      mimeType: resolvedMime,
+      chunkSize: effectiveChunkSize,
+      totalChunks: Number(totalChunks) || 1,
+      receivedChunks: new Set(),
+      fileId,
+      totalParts,
+      isLarge,
+      partsPerHttpChunk,
+      uploadedParts: new Set(),
+      targetChatId,
+      status: 'uploading',
+      tgProgress: 0,
+      error: null,
+      file: null,
+      createdAt: Date.now(),
+    };
+
+    uploadJobs.set(uploadId, job);
+    return { uploadId, status: job.status, mode: job.mode };
+  }
+
+  // Local fallback (when Telegram is disconnected or 0-byte file)
+  const tempPath = path.join(TMP_DIR, `${uploadId}-${safeName}`);
+  await fs.promises.writeFile(tempPath, Buffer.alloc(0));
 
   const job = {
     uploadId,
+    mode: 'local',
     userId,
     folderId: folderId || null,
     name: safeName,
-    size: Number(size) || 0,
+    size: numSize,
     mimeType: resolvedMime,
+    chunkSize: effectiveChunkSize,
     totalChunks: Number(totalChunks) || 1,
-    receivedChunks: 0,
+    receivedChunks: new Set(),
     tempPath,
-    status: 'uploading', // uploading | finalizing | done | error | cancelled
+    status: 'uploading',
     tgProgress: 0,
     error: null,
     file: null,
@@ -50,7 +123,34 @@ function initUpload({ userId, folderId, name, size, mimeType, totalChunks }) {
   };
 
   uploadJobs.set(uploadId, job);
-  return { uploadId, status: job.status };
+  return { uploadId, status: job.status, mode: job.mode };
+}
+
+async function sendTelegramPartWithRetry(client, requestObj) {
+  let attempt = 0;
+  while (true) {
+    attempt += 1;
+    let sender;
+    try {
+      sender = await client.getSender(client.session.dcId);
+      await sender.send(requestObj);
+      return;
+    } catch (err) {
+      if (err instanceof FloodWaitError) {
+        const waitMs = (Number(err.seconds || 1) + 1) * 1000;
+        await sleep(waitMs);
+        continue;
+      }
+      if (attempt < 5) {
+        if (!client.connected) {
+          await client.connect().catch(() => {});
+        }
+        await sleep(1000 * attempt);
+        continue;
+      }
+      throw err;
+    }
+  }
 }
 
 async function appendChunk(uploadId, chunkIndex, buffer) {
@@ -58,56 +158,128 @@ async function appendChunk(uploadId, chunkIndex, buffer) {
   if (!job) throw new Error('Upload session not found');
   if (job.status === 'cancelled') throw new Error('Upload was cancelled');
 
-  await fs.promises.appendFile(job.tempPath, buffer);
-  job.receivedChunks = Math.max(job.receivedChunks + 1, Number(chunkIndex) + 1);
+  const idx = Number(chunkIndex) || 0;
+
+  if (job.mode === 'telegram_direct') {
+    const client = await getClientForUser(job.userId);
+    if (!client) {
+      throw new Error('Telegram connection lost. Reconnect in Account Settings.');
+    }
+
+    const basePartIndex = idx * job.partsPerHttpChunk;
+    const slices = [];
+    for (let offset = 0, subIdx = 0; offset < buffer.length; offset += TG_PART_SIZE, subIdx += 1) {
+      const partBytes = buffer.subarray(offset, Math.min(offset + TG_PART_SIZE, buffer.length));
+      slices.push({
+        filePart: basePartIndex + subIdx,
+        bytes: partBytes,
+      });
+    }
+
+    // Upload 512 KB parts in batches of MTPROTO_PART_WORKERS (4 parallel workers)
+    for (let i = 0; i < slices.length; i += MTPROTO_PART_WORKERS) {
+      if (job.status === 'cancelled') throw new Error('Upload was cancelled');
+      const batch = slices.slice(i, i + MTPROTO_PART_WORKERS);
+      await Promise.all(
+        batch.map(async ({ filePart, bytes }) => {
+          const reqObj = job.isLarge
+            ? new Api.upload.SaveBigFilePart({
+                fileId: job.fileId,
+                filePart,
+                fileTotalParts: job.totalParts,
+                bytes,
+              })
+            : new Api.upload.SaveFilePart({
+                fileId: job.fileId,
+                filePart,
+                bytes,
+              });
+          await sendTelegramPartWithRetry(client, reqObj);
+          job.uploadedParts.add(filePart);
+        })
+      );
+    }
+
+    job.receivedChunks.add(idx);
+    job.tgProgress = Math.min(99, Math.round((job.uploadedParts.size / job.totalParts) * 100));
+
+    return {
+      uploadId,
+      receivedChunks: job.receivedChunks.size,
+      totalChunks: job.totalChunks,
+      tgProgress: job.tgProgress,
+    };
+  }
+
+  // Local mode: positional write at exact chunk offset so retries never corrupt file
+  const byteOffset = idx * job.chunkSize;
+  const fh = await fs.promises.open(job.tempPath, 'r+');
+  try {
+    await fh.write(buffer, 0, buffer.length, byteOffset);
+  } finally {
+    await fh.close();
+  }
+
+  job.receivedChunks.add(idx);
   return {
     uploadId,
-    receivedChunks: job.receivedChunks,
+    receivedChunks: job.receivedChunks.size,
     totalChunks: job.totalChunks,
+    tgProgress: Math.round((job.receivedChunks.size / job.totalChunks) * 100),
   };
 }
 
-async function resolveTargetChat(client) {
-  if (TELEGRAM_CHANNEL_ID) {
-    try {
-      await client.getEntity(TELEGRAM_CHANNEL_ID);
-      return TELEGRAM_CHANNEL_ID;
-    } catch {
-      // Fall back to user's Saved Messages if channel isn't accessible to this account
-    }
-  }
-  return 'me';
-}
+async function completeUpload(uploadId) {
+  const job = uploadJobs.get(uploadId);
+  if (!job) throw new Error('Upload session not found');
+  if (job.status === 'done') return { uploadId, status: 'done', file: job.file };
 
-async function finalizeJobAsync(job) {
+  job.status = 'finalizing';
   const db = getDb();
   const fileId = uuidv4();
   const shareToken = generateToken(12);
   const now = new Date().toISOString();
-  const stat = await fs.promises.stat(job.tempPath);
-  const actualSize = stat.size || job.size;
 
   try {
-    const client = await getClientForUser(job.userId);
+    if (job.mode === 'telegram_direct') {
+      const client = await getClientForUser(job.userId);
+      if (!client) throw new Error('Telegram account disconnected before completion');
 
-    if (client) {
-      const targetChat = await resolveTargetChat(client);
-      const isImage = job.mimeType.startsWith('image/');
+      let targetEntity = 'me';
+      let tgChatId = 'me';
+      if (job.targetChatId && job.targetChatId !== 'me') {
+        try {
+          targetEntity = await resolveEntityWithFallback(client, job.targetChatId);
+          tgChatId = job.targetChatId;
+        } catch (err) {
+          console.warn('[Upload] Target channel unavailable, falling back to Saved Messages:', err.message);
+          targetEntity = 'me';
+          tgChatId = 'me';
+        }
+      }
 
-      const sentMsg = await client.sendFile(targetChat, {
-        file: job.tempPath,
-        forceDocument: !isImage,
+      const fileHandle = job.isLarge
+        ? new Api.InputFileBig({
+            id: job.fileId,
+            parts: job.totalParts,
+            name: job.name,
+          })
+        : new Api.InputFile({
+            id: job.fileId,
+            parts: job.totalParts,
+            name: job.name,
+            md5Checksum: '',
+          });
+
+      const sentMsg = await client.sendFile(targetEntity, {
+        file: fileHandle,
+        forceDocument: true,
+        mimeType: job.mimeType,
+        attributes: [new Api.DocumentAttributeFilename({ fileName: job.name })],
         caption: job.name,
-        workers: 4,
-        progressCallback: (progress) => {
-          job.tgProgress = Math.min(99, Math.round(progress * 100));
-        },
       });
 
-      const tgChatId =
-        targetChat === 'me'
-          ? 'me'
-          : String(sentMsg.chatId || sentMsg.peerId?.channelId || targetChat);
+      const actualSize = Number(sentMsg.media?.document?.size?.toString?.() || job.size);
 
       await db.execute({
         sql: `INSERT INTO files (
@@ -128,11 +300,11 @@ async function finalizeJobAsync(job) {
           now,
         ],
       });
-
-      await fs.promises.unlink(job.tempPath).catch(() => {});
     } else {
-      // Local disk fallback when Telegram MTProto is not yet connected
+      const stat = await fs.promises.stat(job.tempPath);
+      const actualSize = stat.size ?? job.size;
       const destPath = path.join(LOCAL_STORAGE_DIR, `${fileId}-${job.name}`);
+
       try {
         await fs.promises.rename(job.tempPath, destPath);
       } catch {
@@ -164,27 +336,16 @@ async function finalizeJobAsync(job) {
     job.tgProgress = 100;
     job.status = 'done';
     job.file = rowRes.rows[0];
+    return { uploadId, status: 'done', file: job.file };
   } catch (err) {
-    console.error('[Upload] Finalize failed:', err);
+    console.error('[Upload] Complete failed:', err);
     job.status = 'error';
     job.error = err.message || 'Cloud upload failed';
-    await fs.promises.unlink(job.tempPath).catch(() => {});
+    if (job.tempPath) {
+      await fs.promises.unlink(job.tempPath).catch(() => {});
+    }
+    throw err;
   }
-}
-
-async function completeUpload(uploadId) {
-  const job = uploadJobs.get(uploadId);
-  if (!job) throw new Error('Upload session not found');
-  if (job.status === 'done') return { uploadId, status: 'done', file: job.file };
-  if (job.status === 'finalizing') return { uploadId, status: 'finalizing', tgProgress: job.tgProgress };
-
-  job.status = 'finalizing';
-  job.tgProgress = 5;
-
-  // Start transfer asynchronously so large files never hit HTTP request timeout
-  finalizeJobAsync(job);
-
-  return { uploadId, status: job.status, tgProgress: job.tgProgress };
 }
 
 function getUploadStatus(uploadId) {
@@ -203,7 +364,9 @@ async function cancelUpload(uploadId) {
   const job = uploadJobs.get(uploadId);
   if (!job) return;
   job.status = 'cancelled';
-  await fs.promises.unlink(job.tempPath).catch(() => {});
+  if (job.tempPath) {
+    await fs.promises.unlink(job.tempPath).catch(() => {});
+  }
   uploadJobs.delete(uploadId);
 }
 

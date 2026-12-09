@@ -10,7 +10,7 @@ const {
   cancelUpload,
 } = require('../telegram/upload');
 const { importTelegramLink } = require('../telegram/importer');
-const { getClientForUser } = require('../telegram/manager');
+const { getClientForUser, resolveEntityWithFallback } = require('../telegram/manager');
 
 const router = express.Router();
 router.use(requireAuth);
@@ -127,17 +127,18 @@ router.get('/', async (req, res) => {
 });
 
 // Chunked Upload Endpoints
-router.post('/upload/init', (req, res) => {
+router.post('/upload/init', async (req, res) => {
   try {
-    const { folderId, name, size, mimeType, totalChunks } = req.body;
+    const { folderId, name, size, mimeType, totalChunks, chunkSize } = req.body;
     if (!name) return res.status(400).json({ error: 'File name is required' });
-    const result = initUpload({
+    const result = await initUpload({
       userId: req.user.id,
       folderId: folderId || null,
       name,
       size: Number(size || 0),
       mimeType,
       totalChunks: Number(totalChunks || 1),
+      chunkSize: Number(chunkSize || 0),
     });
     res.json(result);
   } catch (err) {
@@ -147,7 +148,7 @@ router.post('/upload/init', (req, res) => {
 
 router.post(
   '/upload/:uploadId/chunk',
-  express.raw({ type: 'application/octet-stream', limit: '10mb' }),
+  express.raw({ type: 'application/octet-stream', limit: '12mb' }),
   async (req, res) => {
     try {
       const chunkIndex = req.query.index || req.headers['x-chunk-index'] || 0;
@@ -304,7 +305,8 @@ router.delete('/:id', async (req, res) => {
       try {
         const client = await getClientForUser(req.user.id);
         if (client) {
-          await client.deleteMessages(file.tg_chat_id || 'me', [Number(file.tg_message_id)], {
+          const targetEntity = await resolveEntityWithFallback(client, file.tg_chat_id || 'me');
+          await client.deleteMessages(targetEntity, [Number(file.tg_message_id)], {
             revoke: true,
           });
         }

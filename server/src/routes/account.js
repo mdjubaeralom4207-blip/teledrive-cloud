@@ -13,6 +13,8 @@ const {
   verifyPhoneCode,
   verifyTwoFactorPassword,
   disconnectUser,
+  listUserChannels,
+  setUserStorageTarget,
 } = require('../telegram/manager');
 const { sanitizeUser } = require('./auth');
 
@@ -126,7 +128,34 @@ router.get('/telegram/status', async (req, res) => {
     username: req.user.tg_username || null,
     phone: req.user.tg_phone || null,
     connectedAt: req.user.tg_connected_at || null,
+    storageChatId: req.user.tg_storage_chat_id || 'me',
+    storageChatTitle: req.user.tg_storage_chat_title || 'Saved Messages',
   });
+});
+
+router.get('/telegram/channels', async (req, res) => {
+  try {
+    const channels = await listUserChannels(req.user.id);
+    res.json({
+      channels,
+      currentChatId: req.user.tg_storage_chat_id || 'me',
+      currentChatTitle: req.user.tg_storage_chat_title || 'Saved Messages',
+    });
+  } catch (err) {
+    res.status(400).json({ error: err.message || 'Failed to load Telegram channels' });
+  }
+});
+
+router.post('/telegram/storage-target', async (req, res) => {
+  try {
+    const result = await setUserStorageTarget(req.user.id, {
+      chatId: req.body.chatId,
+      chatTitle: req.body.chatTitle,
+    });
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(400).json({ error: err.message || 'Failed to save storage destination' });
+  }
 });
 
 router.post('/telegram/send-code', async (req, res) => {

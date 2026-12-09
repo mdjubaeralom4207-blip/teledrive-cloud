@@ -95,7 +95,7 @@ export default function Sidebar({
                 className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5 border-t border-slate-100 dark:border-slate-800"
               >
                 <UploadCloud className="w-4 h-4 text-blue-600" />
-                Upload Files to Cloud
+                Upload Files / Folder
               </button>
               <button
                 onClick={() => handleAction(onOpenImport)}
@@ -191,7 +191,7 @@ export default function Sidebar({
               </div>
               <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
                 {user?.tgConnected
-                  ? 'Active MTProto Cloud Node'
+                  ? `Target: ${user.tgStorageChatTitle || 'Saved Messages'}`
                   : 'Click to link your Telegram account'}
               </div>
             </div>

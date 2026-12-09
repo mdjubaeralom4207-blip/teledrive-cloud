@@ -35,7 +35,7 @@ async function resolveUserFromRequest(req) {
     const payload = jwt.verify(token, JWT_SECRET);
     const db = getDb();
     const result = await db.execute({
-      sql: 'SELECT id, full_name, email, email_verified, totp_enabled, tg_username, tg_phone, tg_connected_at, created_at FROM users WHERE id = ?',
+      sql: 'SELECT id, full_name, email, email_verified, totp_enabled, tg_username, tg_phone, tg_connected_at, tg_storage_chat_id, tg_storage_chat_title, created_at FROM users WHERE id = ?',
       args: [payload.sub],
     });
     return result.rows[0] || null;

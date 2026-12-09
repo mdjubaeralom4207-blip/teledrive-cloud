@@ -1,5 +1,6 @@
 const { TelegramClient, Api } = require('telegram');
 const { StringSession } = require('telegram/sessions');
+const bigInt = require('big-integer');
 const { TELEGRAM_API_ID, TELEGRAM_API_HASH } = require('../config');
 const { encryptString, decryptString } = require('../crypto');
 const { getDb } = require('../db');
@@ -202,9 +203,156 @@ async function disconnectUser(userId) {
   }
   const db = getDb();
   await db.execute({
-    sql: 'UPDATE users SET tg_session_enc = NULL, tg_username = NULL, tg_phone = NULL, tg_connected_at = NULL WHERE id = ?',
+    sql: "UPDATE users SET tg_session_enc = NULL, tg_username = NULL, tg_phone = NULL, tg_connected_at = NULL, tg_storage_chat_id = 'me', tg_storage_chat_title = 'Saved Messages' WHERE id = ?",
     args: [userId],
   });
+}
+
+function normalizeId(val) {
+  return String(val ?? '').trim().replace(/^-100/, '').replace(/^-/, '');
+}
+
+async function resolveEntityWithFallback(client, chatId, channelUsername = null) {
+  if ((!chatId || chatId === 'me') && !channelUsername) {
+    return 'me';
+  }
+
+  if (channelUsername) {
+    try {
+      return await client.getEntity(channelUsername);
+    } catch {
+      // continue to chatId resolution
+    }
+  }
+
+  const raw = String(chatId || '').trim();
+  if (!raw || raw === 'me') return 'me';
+
+  // Try direct entity lookup (works for @usernames and cached IDs)
+  try {
+    return await client.getEntity(raw);
+  } catch {
+    // ignore
+  }
+
+  // Try numeric PeerChannel / numeric ID if raw is numeric
+  const stripped = normalizeId(raw);
+  if (/^\d+$/.test(stripped)) {
+    try {
+      return await client.getEntity(bigInt(raw));
+    } catch {
+      // ignore
+    }
+    try {
+      return await client.getEntity(new Api.PeerChannel({ channelId: bigInt(stripped) }));
+    } catch {
+      // ignore
+    }
+  }
+
+  // Populate GramJS entity cache via getDialogs (essential after server restarts)
+  const dialogs = await client.getDialogs({ limit: 150 });
+  const targetClean = stripped.toLowerCase();
+  for (const d of dialogs) {
+    const ent = d.entity;
+    const dIdClean = normalizeId(d.id?.toString?.() ?? d.id);
+    const entIdClean = normalizeId(ent?.id?.toString?.() ?? ent?.id);
+    const entUser = ent?.username ? `@${ent.username}`.toLowerCase() : '';
+    const rawLower = raw.toLowerCase();
+
+    if (
+      (targetClean && (dIdClean === targetClean || entIdClean === targetClean)) ||
+      (entUser && (entUser === rawLower || ent?.username?.toLowerCase() === rawLower))
+    ) {
+      return d.inputEntity || ent;
+    }
+  }
+
+  throw new Error(`Could not resolve Telegram chat/channel (${raw}). Make sure your connected account is a member/admin of that channel.`);
+}
+
+async function listUserChannels(userId) {
+  const client = await getClientForUser(userId);
+  if (!client) {
+    throw new Error('Telegram account is not connected');
+  }
+
+  const dialogs = await client.getDialogs({ limit: 150 });
+  const channels = [];
+
+  for (const d of dialogs) {
+    const ent = d.entity;
+    if (!ent) continue;
+    const isChannel = ent.className === 'Channel';
+    const isGroupChat = ent.className === 'Chat';
+    if (!isChannel && !isGroupChat) continue;
+
+    // Only list channels/groups where the user can post files
+    const canPost = isChannel
+      ? Boolean(ent.creator || ent.adminRights?.postMessages || ent.megagroup)
+      : true;
+    if (!canPost) continue;
+
+    const rawId = ent.id?.toString?.() ?? String(d.id);
+    const canonicalId = isChannel && !rawId.startsWith('-100') ? `-100${normalizeId(rawId)}` : String(d.id);
+
+    channels.push({
+      id: canonicalId,
+      title: d.title || ent.title || 'Unnamed Channel',
+      username: ent.username ? `@${ent.username}` : null,
+      isBroadcast: Boolean(ent.broadcast),
+    });
+  }
+
+  return channels;
+}
+
+async function setUserStorageTarget(userId, { chatId, chatTitle }) {
+  const raw = String(chatId || 'me').trim();
+  const db = getDb();
+
+  if (!raw || raw === 'me') {
+    await db.execute({
+      sql: "UPDATE users SET tg_storage_chat_id = 'me', tg_storage_chat_title = 'Saved Messages' WHERE id = ?",
+      args: [userId],
+    });
+    return { storageChatId: 'me', storageChatTitle: 'Saved Messages' };
+  }
+
+  const client = await getClientForUser(userId);
+  if (!client) {
+    throw new Error('Connect your Telegram account first before selecting a channel');
+  }
+
+  const resolved = await resolveEntityWithFallback(client, raw);
+  let canonicalId = raw;
+  let resolvedTitle = chatTitle || raw;
+
+  if (resolved && typeof resolved !== 'string') {
+    // Try fetching full entity info if we only got an InputPeerChannel
+    let ent = resolved;
+    if (!ent.title && !ent.className?.includes('Channel')) {
+      try {
+        ent = await client.getEntity(resolved);
+      } catch {
+        // keep resolved
+      }
+    }
+    const numeric = normalizeId(ent.channelId?.toString?.() ?? ent.id?.toString?.() ?? raw);
+    if (numeric && /^\d+$/.test(numeric)) {
+      canonicalId = `-100${numeric}`;
+    }
+    if (ent.title) {
+      resolvedTitle = ent.title;
+    }
+  }
+
+  await db.execute({
+    sql: 'UPDATE users SET tg_storage_chat_id = ?, tg_storage_chat_title = ? WHERE id = ?',
+    args: [canonicalId, resolvedTitle, userId],
+  });
+
+  return { storageChatId: canonicalId, storageChatTitle: resolvedTitle };
 }
 
 module.exports = {
@@ -213,4 +361,7 @@ module.exports = {
   verifyTwoFactorPassword,
   getClientForUser,
   disconnectUser,
+  resolveEntityWithFallback,
+  listUserChannels,
+  setUserStorageTarget,
 };

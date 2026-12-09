@@ -12,6 +12,8 @@ import {
   Lock,
   KeyRound,
   AlertCircle,
+  RefreshCw,
+  MessageSquare,
 } from 'lucide-react';
 import { apiFetch } from '../api/client';
 import { useAuth } from '../context/AuthContext';
@@ -47,6 +49,12 @@ export default function SettingsPage() {
   const [tgLoading, setTgLoading] = useState(false);
   const [tgError, setTgError] = useState('');
 
+  // Upload storage destination (Saved Messages vs Channel)
+  const [channels, setChannels] = useState([]);
+  const [channelsLoading, setChannelsLoading] = useState(false);
+  const [manualChatId, setManualChatId] = useState('');
+  const [savingTarget, setSavingTarget] = useState(false);
+
   // Analytics state
   const [analytics, setAnalytics] = useState(null);
 
@@ -68,7 +76,11 @@ export default function SettingsPage() {
         .then(setAnalytics)
         .catch(() => {});
     }
-  }, [tab]);
+    if (tab === 'telegram' && user?.tgConnected) {
+      loadChannels();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, user?.tgConnected]);
 
   const switchTab = (next) => {
     setTab(next);
@@ -211,11 +223,41 @@ export default function SettingsPage() {
     try {
       await apiFetch('/account/telegram/disconnect', { method: 'POST' });
       await refreshUser();
+      setChannels([]);
       showToast('Telegram account disconnected', 'info');
     } catch (err) {
       showToast(err.message, 'error');
     } finally {
       setTgLoading(false);
+    }
+  };
+
+  const loadChannels = async () => {
+    setChannelsLoading(true);
+    try {
+      const res = await apiFetch('/account/telegram/channels');
+      setChannels(res.channels || []);
+    } catch {
+      // ignore if disconnected
+    } finally {
+      setChannelsLoading(false);
+    }
+  };
+
+  const handleSelectTarget = async (chatId, chatTitle) => {
+    setSavingTarget(true);
+    try {
+      const res = await apiFetch('/account/telegram/storage-target', {
+        method: 'POST',
+        body: { chatId, chatTitle },
+      });
+      await refreshUser();
+      setManualChatId('');
+      showToast(`Upload destination set to "${res.storageChatTitle}"`, 'success');
+    } catch (err) {
+      showToast(err.message || 'Failed to update storage destination', 'error');
+    } finally {
+      setSavingTarget(false);
     }
   };
 
@@ -435,33 +477,145 @@ export default function SettingsPage() {
             </div>
 
             {user?.tgConnected ? (
-              <div className="p-4 rounded-xl bg-emerald-950/25 border border-emerald-500/35 space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-3">
-                    <div className="w-10 h-10 rounded-xl bg-emerald-500/20 text-emerald-400 flex items-center justify-center">
-                      <Send className="w-5 h-5" />
-                    </div>
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="text-sm font-bold text-white">Telegram Connected</span>
-                        <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 text-[10px] font-bold">
-                          Active MTProto
-                        </span>
+              <div className="space-y-4">
+                <div className="p-4 rounded-xl bg-emerald-950/25 border border-emerald-500/35 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-3">
+                      <div className="w-10 h-10 rounded-xl bg-emerald-500/20 text-emerald-400 flex items-center justify-center">
+                        <Send className="w-5 h-5" />
                       </div>
-                      <div className="text-xs text-slate-400 mt-0.5">
-                        Logged in as {user.tgUsername || user.tgPhone}
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <span className="text-sm font-bold text-white">Telegram Connected</span>
+                          <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 text-[10px] font-bold">
+                            Active MTProto
+                          </span>
+                        </div>
+                        <div className="text-xs text-slate-400 mt-0.5">
+                          Logged in as {user.tgUsername || user.tgPhone}
+                        </div>
                       </div>
                     </div>
                   </div>
+
+                  <button
+                    onClick={handleDisconnectTg}
+                    disabled={tgLoading}
+                    className="px-4 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-400 text-xs font-semibold transition"
+                  >
+                    {tgLoading ? 'Disconnecting...' : 'Disconnect'}
+                  </button>
                 </div>
 
-                <button
-                  onClick={handleDisconnectTg}
-                  disabled={tgLoading}
-                  className="px-4 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-400 text-xs font-semibold transition"
-                >
-                  {tgLoading ? 'Disconnecting...' : 'Disconnect'}
-                </button>
+                {/* Upload Storage Destination Selector */}
+                <div className="p-4 rounded-xl bg-slate-900/80 border border-slate-800 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-sm font-bold text-white">Upload Storage Destination</div>
+                      <div className="text-xs text-slate-400 mt-0.5">
+                        Active target:{' '}
+                        <span className="text-blue-400 font-semibold">
+                          {user.tgStorageChatTitle || 'Saved Messages'}
+                        </span>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={loadChannels}
+                      disabled={channelsLoading}
+                      className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 inline-flex items-center gap-1.5"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${channelsLoading ? 'animate-spin' : ''}`} />
+                      Refresh Channels
+                    </button>
+                  </div>
+
+                  <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+                    {/* Default: Saved Messages */}
+                    <button
+                      type="button"
+                      disabled={savingTarget}
+                      onClick={() => handleSelectTarget('me', 'Saved Messages')}
+                      className={`w-full p-3 rounded-xl border text-left flex items-center justify-between gap-3 transition ${
+                        (user.tgStorageChatId || 'me') === 'me'
+                          ? 'bg-blue-600/15 border-blue-500 text-white'
+                          : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:border-slate-700'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <MessageSquare className="w-4 h-4 text-blue-400 shrink-0" />
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold">Saved Messages (Default)</div>
+                          <div className="text-[11px] text-slate-400 truncate">
+                            Private personal Telegram cloud chat
+                          </div>
+                        </div>
+                      </div>
+                      {(user.tgStorageChatId || 'me') === 'me' && (
+                        <CheckCircle2 className="w-4 h-4 text-blue-400 shrink-0" />
+                      )}
+                    </button>
+
+                    {/* User's Telegram Channels / Groups */}
+                    {channels.map((ch) => {
+                      const active = user.tgStorageChatId === ch.id;
+                      return (
+                        <button
+                          key={ch.id}
+                          type="button"
+                          disabled={savingTarget}
+                          onClick={() => handleSelectTarget(ch.id, ch.title)}
+                          className={`w-full p-3 rounded-xl border text-left flex items-center justify-between gap-3 transition ${
+                            active
+                              ? 'bg-blue-600/15 border-blue-500 text-white'
+                              : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:border-slate-700'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <Send className="w-4 h-4 text-cyan-400 shrink-0" />
+                            <div className="min-w-0">
+                              <div className="text-xs font-bold truncate">{ch.title}</div>
+                              <div className="text-[11px] text-slate-400 truncate">
+                                {ch.username ? `${ch.username} • ` : ''}
+                                {ch.isBroadcast ? 'Channel' : 'Group'} ({ch.id})
+                              </div>
+                            </div>
+                          </div>
+                          {active && <CheckCircle2 className="w-4 h-4 text-blue-400 shrink-0" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Manual Channel ID / @username input */}
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (manualChatId.trim()) handleSelectTarget(manualChatId.trim(), manualChatId.trim());
+                    }}
+                    className="flex gap-2 pt-2 border-t border-slate-800"
+                  >
+                    <input
+                      type="text"
+                      value={manualChatId}
+                      onChange={(e) => setManualChatId(e.target.value)}
+                      placeholder="Or enter Channel ID (-100...) or @username"
+                      className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-blue-500"
+                    />
+                    <button
+                      type="submit"
+                      disabled={savingTarget || !manualChatId.trim()}
+                      className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold disabled:opacity-50 shrink-0"
+                    >
+                      {savingTarget ? 'Saving...' : 'Save'}
+                    </button>
+                  </form>
+
+                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                    No Bot Token needed — your connected MTProto account uploads up to 2.0 GB
+                    directly to Saved Messages or any channel where you are an admin.
+                  </p>
+                </div>
               </div>
             ) : (
               <>

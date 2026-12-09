@@ -103,6 +103,22 @@ async function initDb() {
   for (const sql of statements) {
     await db.execute(sql);
   }
+
+  // Idempotent column migrations for storage destination selection
+  const migrations = [
+    "ALTER TABLE users ADD COLUMN tg_storage_chat_id TEXT DEFAULT 'me'",
+    "ALTER TABLE users ADD COLUMN tg_storage_chat_title TEXT DEFAULT 'Saved Messages'",
+  ];
+  for (const m of migrations) {
+    try {
+      await db.execute(m);
+    } catch (err) {
+      const msg = String(err?.message || '').toLowerCase();
+      if (!msg.includes('duplicate column') && !msg.includes('already exists')) {
+        throw err;
+      }
+    }
+  }
   return db;
 }
 

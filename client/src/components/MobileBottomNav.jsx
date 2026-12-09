@@ -48,7 +48,7 @@ export default function MobileBottomNav({
               className="w-full p-3 rounded-xl bg-blue-600 text-white text-xs font-semibold flex items-center gap-3"
             >
               <UploadCloud className="w-4 h-4" />
-              Upload Files to Cloud (Up to 2GB)
+              Upload Files / Folder (Up to 2GB)
             </button>
             <button
               onClick={() => runAction(onOpenImport)}

@@ -1,10 +1,10 @@
 const fs = require('fs');
 const bigInt = require('big-integer');
 const { Api } = require('telegram');
-const { getClientForUser } = require('./manager');
+const { getClientForUser, resolveEntityWithFallback } = require('./manager');
 
 const DEFAULT_CHUNK_WINDOW = 2 * 1024 * 1024; // 2 MB partial stream window per request
-const ALIGN_UNIT = 4096; // Telegram MTProto requires offset % 4096 === 0
+const PART_SIZE = 512 * 1024; // 512 KB aligned MTProto part size (divisible by 4096)
 
 function parseRangeHeader(rangeHeader, totalSize) {
   if (!rangeHeader || !rangeHeader.startsWith('bytes=')) return null;
@@ -18,29 +18,19 @@ function parseRangeHeader(rangeHeader, totalSize) {
   return { start, end, hasExplicitEnd: Boolean(rawEnd) };
 }
 
-async function resolveTelegramEntity(client, file) {
-  if (file.tg_channel_username) {
-    return client.getEntity(file.tg_channel_username);
-  }
-  if (file.tg_chat_id === 'me') {
-    return 'me';
-  }
-  try {
-    return await client.getEntity(file.tg_chat_id);
-  } catch {
-    // Numeric channel ID fallback
-    const cleanId = String(file.tg_chat_id).replace(/^-100/, '').replace(/^-/, '');
-    return new Api.PeerChannel({ channelId: bigInt(cleanId) });
-  }
+function buildContentDisposition(fileName, download) {
+  const mode = download ? 'attachment' : 'inline';
+  const raw = String(fileName || 'file');
+  const asciiFallback = raw.replace(/[^\x20-\x7E]/g, '_').replace(/["\\]/g, '_');
+  const encoded = encodeURIComponent(raw);
+  return `${mode}; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
 }
 
 async function streamFileResponse(req, res, file, { download = false } = {}) {
-  const totalSize = Number(file.size || 0);
   const mimeType = file.mime_type || 'application/octet-stream';
-  const safeName = String(file.name || 'file').replace(/"/g, '');
-  const disposition = download ? `attachment; filename="${safeName}"` : `inline; filename="${safeName}"`;
+  const disposition = buildContentDisposition(file.name, download);
 
-  // Demo virtual sample files (tiny synthetic MP4/PDF fallback if local_path doesn't exist)
+  // Local file fallback
   if (file.storage_type === 'local') {
     if (!file.local_path || !fs.existsSync(file.local_path)) {
       return res.status(404).json({ error: 'File data not found on server' });
@@ -89,40 +79,131 @@ async function streamFileResponse(req, res, file, { download = false } = {}) {
     });
   }
 
-  let entity;
-  let messages;
+  let msg;
   try {
-    entity = await resolveTelegramEntity(client, file);
-    messages = await client.getMessages(entity, { ids: [Number(file.tg_message_id)] });
+    const entity = await resolveEntityWithFallback(client, file.tg_chat_id, file.tg_channel_username);
+    const messages = await client.getMessages(entity, { ids: [Number(file.tg_message_id)] });
+    msg = messages?.[0];
   } catch (err) {
     console.error('[Stream] Failed to fetch Telegram message:', err.message);
     return res.status(502).json({ error: 'Unable to fetch media from Telegram' });
   }
 
-  const msg = messages?.[0];
   if (!msg || !msg.media) {
     return res.status(404).json({ error: 'Media message no longer exists on Telegram' });
   }
 
-  const range = parseRangeHeader(req.headers.range, totalSize);
+  // Case A: Compressed Telegram Photo (MessageMediaPhoto)
+  if (msg.media instanceof Api.MessageMediaPhoto || (msg.media.photo && !msg.media.document)) {
+    try {
+      const buf = await client.downloadMedia(msg);
+      const photoBuf = Buffer.isBuffer(buf) ? buf : Buffer.from(buf || []);
+      if (photoBuf.length === 0) {
+        return res.status(404).json({ error: 'Photo bytes unavailable on Telegram' });
+      }
+      const range = parseRangeHeader(req.headers.range, photoBuf.length);
+      if (range?.invalid) {
+        return res.status(416).set('Content-Range', `bytes */${photoBuf.length}`).end();
+      }
+      if (range && !download) {
+        const slice = photoBuf.subarray(range.start, range.end + 1);
+        res.writeHead(206, {
+          'Content-Range': `bytes ${range.start}-${range.end}/${photoBuf.length}`,
+          'Accept-Ranges': 'bytes',
+          'Content-Length': slice.length,
+          'Content-Type': mimeType.startsWith('image/') ? mimeType : 'image/jpeg',
+          'Content-Disposition': disposition,
+          'Cache-Control': 'private, max-age=3600',
+        });
+        return res.end(slice);
+      }
+
+      res.writeHead(200, {
+        'Accept-Ranges': 'bytes',
+        'Content-Length': photoBuf.length,
+        'Content-Type': mimeType.startsWith('image/') ? mimeType : 'image/jpeg',
+        'Content-Disposition': disposition,
+        'Cache-Control': 'private, max-age=3600',
+      });
+      return res.end(photoBuf);
+    } catch (err) {
+      console.error('[Stream] Photo download failed:', err.message);
+      return res.status(502).json({ error: 'Failed to load photo from Telegram' });
+    }
+  }
+
+  // Case B: Telegram Document (Videos, Audio, PDFs, HTML, Archives, Uncompressed Images)
+  const doc = msg.media.document;
+  if (!doc) {
+    return res.status(404).json({ error: 'Unsupported Telegram media type' });
+  }
+
+  const actualTotalSize = Number(doc.size?.toString?.() || doc.size || file.size || 0);
+  const range = parseRangeHeader(req.headers.range, actualTotalSize);
   if (range?.invalid) {
-    return res.status(416).set('Content-Range', `bytes */${totalSize}`).end();
+    return res.status(416).set('Content-Range', `bytes */${actualTotalSize}`).end();
   }
 
   let start = 0;
-  let end = totalSize - 1;
+  let end = actualTotalSize - 1;
   let statusCode = 200;
 
   if (range && !download) {
     start = range.start;
-    // Cap open-ended video seek ranges to 2 MB so browser seeks respond instantly
     end = range.hasExplicitEnd
-      ? Math.min(range.end, totalSize - 1)
-      : Math.min(start + DEFAULT_CHUNK_WINDOW - 1, totalSize - 1);
+      ? Math.min(range.end, actualTotalSize - 1)
+      : Math.min(start + DEFAULT_CHUNK_WINDOW - 1, actualTotalSize - 1);
     statusCode = 206;
   }
 
   const contentLength = Math.max(0, end - start + 1);
+  if (contentLength === 0) {
+    res.writeHead(statusCode, {
+      'Accept-Ranges': 'bytes',
+      'Content-Length': 0,
+      'Content-Type': mimeType,
+      'Content-Disposition': disposition,
+    });
+    return res.end();
+  }
+
+  const inputLocation = new Api.InputDocumentFileLocation({
+    id: doc.id,
+    accessHash: doc.accessHash,
+    fileReference: doc.fileReference,
+    thumbSize: '',
+  });
+
+  const alignedOffset = Math.floor(start / PART_SIZE) * PART_SIZE;
+  let skipBytes = start - alignedOffset;
+  const totalNeeded = contentLength + skipBytes;
+  const chunkCount = Math.max(1, Math.ceil(totalNeeded / PART_SIZE));
+
+  let iter;
+  let firstChunk;
+  try {
+    // GramJS iterDownload takes ONE single options object!
+    iter = client.iterDownload({
+      file: inputLocation,
+      dcId: doc.dcId,
+      offset: bigInt(alignedOffset),
+      requestSize: PART_SIZE,
+      chunkSize: PART_SIZE,
+      limit: chunkCount,
+      fileSize: bigInt(actualTotalSize),
+    })[Symbol.asyncIterator]();
+
+    // Fetch first chunk BEFORE sending headers so errors return proper 502 instead of 0-byte stalled downloads
+    const first = await iter.next();
+    if (first.done || !first.value) {
+      return res.status(404).json({ error: 'Empty stream returned from Telegram' });
+    }
+    firstChunk = first.value;
+  } catch (err) {
+    console.error('[Stream] Failed to start MTProto download:', err.message);
+    return res.status(502).json({ error: err.message || 'Failed to stream from Telegram' });
+  }
+
   const headers = {
     'Accept-Ranges': 'bytes',
     'Content-Length': contentLength,
@@ -131,65 +212,56 @@ async function streamFileResponse(req, res, file, { download = false } = {}) {
     'Cache-Control': 'private, max-age=3600',
   };
   if (statusCode === 206) {
-    headers['Content-Range'] = `bytes ${start}-${end}/${totalSize}`;
+    headers['Content-Range'] = `bytes ${start}-${end}/${actualTotalSize}`;
   }
 
   res.writeHead(statusCode, headers);
 
-  if (contentLength === 0) {
-    return res.end();
-  }
-
-  const alignedOffset = Math.floor(start / ALIGN_UNIT) * ALIGN_UNIT;
-  let skipBytes = start - alignedOffset;
   let remaining = contentLength;
   let aborted = false;
 
   req.on('close', () => {
     aborted = true;
+    iter.return?.().catch(() => {});
   });
 
+  const writeBuffer = async (rawChunk) => {
+    let buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+    if (skipBytes > 0) {
+      if (buf.length <= skipBytes) {
+        skipBytes -= buf.length;
+        return;
+      }
+      buf = buf.subarray(skipBytes);
+      skipBytes = 0;
+    }
+    if (buf.length > remaining) {
+      buf = buf.subarray(0, remaining);
+    }
+    if (buf.length === 0) return;
+
+    const ok = res.write(buf);
+    remaining -= buf.length;
+    if (!ok && !aborted && remaining > 0) {
+      await new Promise((resolve) => res.once('drain', resolve));
+    }
+  };
+
   try {
-    const iterator = client.iterDownload(msg.media, {
-      offset: bigInt(alignedOffset),
-      limit: contentLength + skipBytes,
-      requestSize: 512 * 1024,
-    });
+    await writeBuffer(firstChunk);
 
-    for await (const chunk of iterator) {
-      if (aborted || res.writableEnded) break;
-      let buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-
-      if (skipBytes > 0) {
-        if (buf.length <= skipBytes) {
-          skipBytes -= buf.length;
-          continue;
-        }
-        buf = buf.subarray(skipBytes);
-        skipBytes = 0;
-      }
-
-      if (buf.length > remaining) {
-        buf = buf.subarray(0, remaining);
-      }
-
-      const ok = res.write(buf);
-      remaining -= buf.length;
-
-      if (remaining <= 0) break;
-      if (!ok && !aborted) {
-        await new Promise((resolve) => res.once('drain', resolve));
-      }
+    while (!aborted && !res.writableEnded && remaining > 0) {
+      const next = await iter.next();
+      if (next.done || !next.value) break;
+      await writeBuffer(next.value);
     }
 
     if (!res.writableEnded) {
       res.end();
     }
   } catch (err) {
-    console.error('[Stream] Error during MTProto download:', err.message);
-    if (!res.headersSent) {
-      res.status(500).json({ error: 'Stream interrupted' });
-    } else if (!res.writableEnded) {
+    console.error('[Stream] Error mid-stream:', err.message);
+    if (!res.writableEnded) {
       res.end();
     }
   }
