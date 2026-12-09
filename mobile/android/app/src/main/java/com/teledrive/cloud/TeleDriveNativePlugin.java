@@ -1,0 +1,154 @@
+package com.teledrive.cloud;
+
+import android.Manifest;
+import android.app.Activity;
+import android.content.ClipData;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.os.Build;
+import android.webkit.CookieManager;
+
+import androidx.activity.result.ActivityResult;
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
+
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.ActivityCallback;
+import com.getcapacitor.annotation.CapacitorPlugin;
+
+import java.util.ArrayList;
+
+@CapacitorPlugin(name = "TeleDriveNative")
+public class TeleDriveNativePlugin extends Plugin {
+    private static final String BASE_URL = "https://teledrive-cloud.onrender.com";
+
+    private void startServiceCompat(Intent intent) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            getContext().startForegroundService(intent);
+        } else {
+            getContext().startService(intent);
+        }
+    }
+
+    @PluginMethod
+    public void requestNotificationPermission(PluginCall call) {
+        if (Build.VERSION.SDK_INT >= 33) {
+            if (ContextCompat.checkSelfPermission(getContext(), Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED) {
+                ActivityCompat.requestPermissions(
+                        getActivity(),
+                        new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                        9001
+                );
+            }
+        }
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void startForegroundNotice(PluginCall call) {
+        Intent i = new Intent(getContext(), UploadForegroundService.class);
+        i.setAction(UploadForegroundService.ACTION_WEB_START);
+        i.putExtra("title", call.getString("title", "Uploading to TeleDrive Cloud"));
+        i.putExtra("text", call.getString("text", "Preparing upload..."));
+        i.putExtra("progress", call.getInt("progress", 0));
+        startServiceCompat(i);
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void updateForegroundNotice(PluginCall call) {
+        Intent i = new Intent(getContext(), UploadForegroundService.class);
+        i.setAction(UploadForegroundService.ACTION_WEB_UPDATE);
+        i.putExtra("title", call.getString("title", "Uploading to TeleDrive Cloud"));
+        i.putExtra("text", call.getString("text", ""));
+        i.putExtra("progress", call.getInt("progress", 0));
+        i.putExtra("indeterminate", Boolean.TRUE.equals(call.getBoolean("indeterminate", false)));
+        getContext().startService(i);
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void finishForegroundNotice(PluginCall call) {
+        Intent i = new Intent(getContext(), UploadForegroundService.class);
+        i.setAction(UploadForegroundService.ACTION_WEB_FINISH);
+        i.putExtra("title", call.getString("title", ""));
+        i.putExtra("text", call.getString("text", ""));
+        getContext().startService(i);
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void pickAndUploadInBackground(PluginCall call) {
+        Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        picker.addCategory(Intent.CATEGORY_OPENABLE);
+        picker.setType("*/*");
+        picker.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        picker.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        startActivityForResult(call, picker, "onFilesPicked");
+    }
+
+    @ActivityCallback
+    private void onFilesPicked(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        if (result.getResultCode() != Activity.RESULT_OK || result.getData() == null) {
+            JSObject ret = new JSObject();
+            ret.put("started", false);
+            ret.put("count", 0);
+            call.resolve(ret);
+            return;
+        }
+
+        Intent data = result.getData();
+        ArrayList<Uri> uris = new ArrayList<>();
+        if (data.getClipData() != null) {
+            ClipData cd = data.getClipData();
+            for (int i = 0; i < cd.getItemCount(); i++) {
+                Uri u = cd.getItemAt(i).getUri();
+                if (u != null) uris.add(u);
+            }
+        } else if (data.getData() != null) {
+            uris.add(data.getData());
+        }
+
+        if (uris.isEmpty()) {
+            JSObject ret = new JSObject();
+            ret.put("started", false);
+            ret.put("count", 0);
+            call.resolve(ret);
+            return;
+        }
+
+        for (Uri u : uris) {
+            try {
+                getContext().getContentResolver().takePersistableUriPermission(
+                        u,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                );
+            } catch (Exception ignored) {
+            }
+        }
+
+        String cookies = CookieManager.getInstance().getCookie(BASE_URL);
+        String folderId = call.getString("folderId", "");
+
+        Intent svc = new Intent(getContext(), UploadForegroundService.class);
+        svc.setAction(UploadForegroundService.ACTION_NATIVE_UPLOAD);
+        svc.putParcelableArrayListExtra("uris", uris);
+        svc.putExtra("folderId", folderId);
+        svc.putExtra("cookies", cookies != null ? cookies : "");
+        svc.putExtra("baseUrl", BASE_URL);
+        startServiceCompat(svc);
+
+        JSObject ret = new JSObject();
+        ret.put("started", true);
+        ret.put("count", uris.size());
+        call.resolve(ret);
+    }
+}

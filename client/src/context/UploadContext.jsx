@@ -2,6 +2,12 @@ import React, { createContext, useCallback, useContext, useEffect, useRef, useSt
 import { apiFetch } from '../api/client';
 import { useToast } from './ToastContext';
 import { extractMediaMeta } from '../utils/thumbnail';
+import {
+  isNativeApp,
+  nativeStartNotice,
+  nativeUpdateNotice,
+  nativeFinishNotice,
+} from '../utils/nativeBridge';
 
 const UploadContext = createContext(null);
 
@@ -47,6 +53,19 @@ export function UploadProvider({ children }) {
   const pendingTasksRef = useRef([]);
   const runningCountRef = useRef(0);
   const wakeLockRef = useRef(null);
+  const lastNativeNoticeRef = useRef(0);
+
+  useEffect(() => {
+    const onNativeDone = () => {
+      listenersRef.current.forEach((fn) => {
+        try {
+          fn(null);
+        } catch {}
+      });
+    };
+    window.addEventListener('teledrive-native-upload-done', onNativeDone);
+    return () => window.removeEventListener('teledrive-native-upload-done', onNativeDone);
+  }, []);
 
   const requestNotificationPermission = useCallback(async () => {
     if (typeof window === 'undefined' || !('Notification' in window)) {
@@ -193,9 +212,23 @@ export function UploadProvider({ children }) {
             percent: resumedPct,
             phase: `Resumed from ${resumedPct}%`,
           });
+          if (isNativeApp()) {
+            nativeStartNotice({
+              title: `Resuming ${file.name}`,
+              text: `Resumed from ${resumedPct}%`,
+              progress: resumedPct,
+            });
+          }
         } else {
           updateJob(localId, { uploadId, phase: 'Uploading directly to Cloud' });
           sendSystemNotification('Uploading to TeleDrive Cloud', `Uploading ${file.name}...`, `upload-${localId}`);
+          if (isNativeApp()) {
+            nativeStartNotice({
+              title: `Uploading ${file.name}`,
+              text: 'Connecting to TeleDrive Cloud...',
+              progress: 0,
+            });
+          }
         }
 
         const startTime = Date.now();
@@ -218,9 +251,25 @@ export function UploadProvider({ children }) {
             lastNotifPct = pct;
             sendSystemNotification(
               `Uploading ${pct}% — TeleDrive`,
-              `${file.name} (${Math.round(speedBps / (1024 * 1024) * 10) / 10} MB/s)`,
+              `${file.name} (${Math.round((speedBps / (1024 * 1024)) * 10) / 10} MB/s)`,
               `upload-${localId}`
             );
+          }
+
+          if (isNativeApp()) {
+            const nowTs = Date.now();
+            if (nowTs - lastNativeNoticeRef.current > 700) {
+              lastNativeNoticeRef.current = nowTs;
+              const mbDone = (totalUploaded / (1024 * 1024)).toFixed(1);
+              const mbTotal = (file.size / (1024 * 1024)).toFixed(1);
+              const mbSpeed = (speedBps / (1024 * 1024)).toFixed(1);
+              nativeUpdateNotice({
+                title: `Uploading ${file.name}`,
+                text: `${pct}% • ${mbDone} / ${mbTotal} MB (${mbSpeed} MB/s)`,
+                progress: pct,
+                indeterminate: false,
+              });
+            }
           }
 
           updateJob(localId, {
@@ -274,6 +323,12 @@ export function UploadProvider({ children }) {
           notifyComplete(compRes.file);
           showToast(`${file.name} uploaded to TeleDrive Cloud`, 'success');
           sendSystemNotification('Upload Complete ✓', `${file.name} is saved to TeleDrive Cloud.`, `upload-${localId}`);
+          if (isNativeApp() && pendingTasksRef.current.length === 0) {
+            nativeFinishNotice({
+              title: 'Upload Complete ✓',
+              text: `${file.name} saved to TeleDrive Cloud`,
+            });
+          }
           return;
         }
 
@@ -287,6 +342,12 @@ export function UploadProvider({ children }) {
             notifyComplete(st.file);
             showToast(`${file.name} uploaded to TeleDrive Cloud`, 'success');
             sendSystemNotification('Upload Complete ✓', `${file.name} is saved to TeleDrive Cloud.`, `upload-${localId}`);
+            if (isNativeApp() && pendingTasksRef.current.length === 0) {
+              nativeFinishNotice({
+                title: 'Upload Complete ✓',
+                text: `${file.name} saved to TeleDrive Cloud`,
+              });
+            }
           } else if (st.status === 'error') {
             throw new Error(st.error || 'Cloud transfer failed');
           }
@@ -299,6 +360,12 @@ export function UploadProvider({ children }) {
           updateJob(localId, { status: 'error', phase: err.message || 'Upload failed', error: err.message });
           showToast(`Upload failed (${file.name}): ${err.message}`, 'error');
           sendSystemNotification('Upload Failed', `${file.name}: ${err.message}`, `upload-${localId}`);
+          if (isNativeApp() && pendingTasksRef.current.length === 0) {
+            nativeFinishNotice({
+              title: 'Upload Failed',
+              text: `${file.name}: ${err.message}`,
+            });
+          }
         }
       }
     },
@@ -433,6 +500,9 @@ export function UploadProvider({ children }) {
       }
     }
     setQueue((prev) => prev.filter((j) => j.status === 'done'));
+    if (isNativeApp()) {
+      nativeFinishNotice({ title: '', text: '' });
+    }
   }, [queue]);
 
   const clearCompleted = useCallback(() => {

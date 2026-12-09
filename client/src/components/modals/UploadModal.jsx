@@ -9,9 +9,12 @@ import {
   Trash2,
   Bell,
   AlertTriangle,
+  Smartphone,
 } from 'lucide-react';
 import { apiFetch } from '../../api/client';
 import { useUpload } from '../../context/UploadContext';
+import { useToast } from '../../context/ToastContext';
+import { isNativeApp, nativePickBackgroundUpload } from '../../utils/nativeBridge';
 import { formatBytes } from '../../utils/format';
 
 async function readDroppedEntries(dataTransferItems) {
@@ -82,6 +85,7 @@ export default function UploadModal({ open, onClose, folderId }) {
     clearCompleted,
   } = useUpload();
 
+  const { showToast } = useToast();
   const [dragOver, setDragOver] = useState(false);
   const [duplicatePrompt, setDuplicatePrompt] = useState(null); // { files, duplicates }
   const fileInputRef = useRef(null);
@@ -266,6 +270,25 @@ export default function UploadModal({ open, onClose, folderId }) {
               <FolderUp className="w-3.5 h-3.5 text-blue-500" />
               Upload Folder
             </button>
+            {isNativeApp() && (
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await nativePickBackgroundUpload(folderId || '');
+                  if (res?.started) {
+                    showToast(
+                      `Background upload started for ${res.count} file(s)! Check your notification bar.`,
+                      'success'
+                    );
+                    onClose();
+                  }
+                }}
+                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-sm transition"
+              >
+                <Smartphone className="w-3.5 h-3.5" />
+                Background Upload (Survives App Close)
+              </button>
+            )}
           </div>
         </div>
 

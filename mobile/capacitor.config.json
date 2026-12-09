@@ -1,0 +1,18 @@
+{
+  "appId": "com.teledrive.cloud",
+  "appName": "TeleDrive Cloud",
+  "webDir": "www",
+  "server": {
+    "url": "https://teledrive-cloud.onrender.com",
+    "cleartext": false,
+    "androidScheme": "https",
+    "allowNavigation": [
+      "teledrive-cloud.onrender.com",
+      "*.onrender.com"
+    ]
+  },
+  "android": {
+    "backgroundColor": "#060b19",
+    "allowMixedContent": false
+  }
+}
