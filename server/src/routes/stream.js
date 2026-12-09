@@ -2,6 +2,7 @@ const express = require('express');
 const { getDb } = require('../db');
 const { optionalAuth } = require('../middleware/auth');
 const { streamFileResponse } = require('../telegram/stream');
+const { verifyShareUnlockToken } = require('./share');
 
 const router = express.Router();
 router.use(optionalAuth);
@@ -10,8 +11,22 @@ async function authorizeFileAccess(req, file) {
   if (!file || file.is_trashed) return false;
   if (req.user && file.user_id === req.user.id) return true;
 
+  // Check public file share token (+ expiry & password unlock token)
   const shareToken = req.query.shareToken ? String(req.query.shareToken) : null;
   if (shareToken && shareToken === file.share_token && file.share_access === 'public') {
+    if (file.share_expires_at && new Date(file.share_expires_at).getTime() < Date.now()) {
+      return false;
+    }
+    if (file.share_password_hash) {
+      const unlockToken = req.query.unlock ? String(req.query.unlock) : '';
+      return verifyShareUnlockToken(unlockToken, 'file', file.id);
+    }
+    return true;
+  }
+
+  // Check shared folder access token
+  const folderToken = req.query.folderToken ? String(req.query.folderToken) : null;
+  if (folderToken && file.folder_id && verifyShareUnlockToken(folderToken, 'folder', file.folder_id)) {
     return true;
   }
 

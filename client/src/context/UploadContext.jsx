@@ -1,6 +1,7 @@
-import React, { createContext, useCallback, useContext, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { apiFetch } from '../api/client';
 import { useToast } from './ToastContext';
+import { extractMediaMeta } from '../utils/thumbnail';
 
 const UploadContext = createContext(null);
 
@@ -9,15 +10,75 @@ const CHUNK_CONCURRENCY = 2;
 const MAX_CONCURRENT_FILES = 2;
 const MAX_CHUNK_RETRIES = 4;
 
+async function sendSystemNotification(title, body, tag = 'teledrive-upload') {
+  if (typeof window === 'undefined' || !('Notification' in window)) return;
+  if (Notification.permission !== 'granted') return;
+
+  try {
+    if ('serviceWorker' in navigator) {
+      const reg = await navigator.serviceWorker.ready;
+      if (reg && typeof reg.showNotification === 'function') {
+        await reg.showNotification(title, {
+          body,
+          icon: '/icon.svg',
+          badge: '/icon.svg',
+          tag,
+          renotify: true,
+        });
+        return;
+      }
+    }
+    new Notification(title, { body, icon: '/icon.svg', tag });
+  } catch {
+    // ignore browser notification restrictions
+  }
+}
+
 export function UploadProvider({ children }) {
   const { showToast } = useToast();
   const [queue, setQueue] = useState([]);
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [notifPermission, setNotifPermission] = useState(() =>
+    typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported'
+  );
 
   const listenersRef = useRef(new Set());
   const cancelledRef = useRef(new Set());
   const pendingTasksRef = useRef([]);
   const runningCountRef = useRef(0);
+  const wakeLockRef = useRef(null);
+
+  const requestNotificationPermission = useCallback(async () => {
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      return 'unsupported';
+    }
+    const perm = await Notification.requestPermission();
+    setNotifPermission(perm);
+    if (perm === 'granted') {
+      showToast('Upload notifications enabled!', 'success');
+    } else if (perm === 'denied') {
+      showToast('Notification permission blocked in browser settings', 'info');
+    }
+    return perm;
+  }, [showToast]);
+
+  const manageWakeLock = useCallback(async (shouldLock) => {
+    try {
+      if (shouldLock && !wakeLockRef.current && 'wakeLock' in navigator) {
+        wakeLockRef.current = await navigator.wakeLock.request('screen');
+      } else if (!shouldLock && wakeLockRef.current) {
+        await wakeLockRef.current.release();
+        wakeLockRef.current = null;
+      }
+    } catch {
+      // ignore unsupported or battery saver wakeLock failures
+    }
+  }, []);
+
+  useEffect(() => {
+    const active = queue.some((j) => j.status === 'uploading');
+    manageWakeLock(active);
+  }, [queue, manageWakeLock]);
 
   const subscribeComplete = useCallback((fn) => {
     listenersRef.current.add(fn);
@@ -90,9 +151,13 @@ export function UploadProvider({ children }) {
   const processFile = useCallback(
     async (localId, file, folderId) => {
       const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+      const fingerprint = `${file.name}:${file.size}:${file.lastModified}:${folderId || 'root'}`;
       let uploadId = null;
 
       try {
+        updateJob(localId, { phase: 'Generating thumbnail & metadata...' });
+        const { thumbnail, duration } = await extractMediaMeta(file);
+
         updateJob(localId, { phase: 'Initializing Cloud Stream' });
         const initRes = await apiFetch('/files/upload/init', {
           method: 'POST',
@@ -103,24 +168,60 @@ export function UploadProvider({ children }) {
             mimeType: file.type || 'application/octet-stream',
             totalChunks,
             chunkSize: CHUNK_SIZE,
+            fingerprint,
+            thumbnail,
+            duration,
           },
         });
         uploadId = initRes.uploadId;
-        updateJob(localId, { uploadId, phase: 'Uploading directly to Cloud' });
+        const alreadyDoneSet = new Set(initRes.uploadedChunks || []);
+        const chunkBytes = new Map();
+
+        for (const cIdx of alreadyDoneSet) {
+          const s = cIdx * CHUNK_SIZE;
+          const e = Math.min(file.size, s + CHUNK_SIZE);
+          chunkBytes.set(cIdx, Math.max(0, e - s));
+        }
+
+        if (initRes.resumed && alreadyDoneSet.size > 0) {
+          const resumedBytes = Array.from(chunkBytes.values()).reduce((a, b) => a + b, 0);
+          const resumedPct = file.size > 0 ? Math.min(99, Math.round((resumedBytes / file.size) * 100)) : 0;
+          showToast(`Resuming "${file.name}" from ${resumedPct}%`, 'info');
+          updateJob(localId, {
+            uploadId,
+            uploadedBytes: resumedBytes,
+            percent: resumedPct,
+            phase: `Resumed from ${resumedPct}%`,
+          });
+        } else {
+          updateJob(localId, { uploadId, phase: 'Uploading directly to Cloud' });
+          sendSystemNotification('Uploading to TeleDrive Cloud', `Uploading ${file.name}...`, `upload-${localId}`);
+        }
 
         const startTime = Date.now();
-        const chunkBytes = new Map();
+        const baseResumedBytes = Array.from(chunkBytes.values()).reduce((a, b) => a + b, 0);
+        let lastNotifPct = -25;
 
         const reportProgress = () => {
           let totalUploaded = 0;
           for (const v of chunkBytes.values()) totalUploaded += v;
           totalUploaded = Math.min(file.size, totalUploaded);
 
+          const newlyUploaded = Math.max(0, totalUploaded - baseResumedBytes);
           const elapsedSec = Math.max(0.25, (Date.now() - startTime) / 1000);
-          const speedBps = totalUploaded / elapsedSec;
+          const speedBps = newlyUploaded / elapsedSec;
           const pct = file.size > 0 ? Math.min(99, Math.round((totalUploaded / file.size) * 100)) : 100;
           const remainingBytes = Math.max(0, file.size - totalUploaded);
           const etaSec = speedBps > 0 ? Math.round(remainingBytes / speedBps) : 0;
+
+          if (pct >= lastNotifPct + 25 && pct > 0 && pct < 100) {
+            lastNotifPct = pct;
+            sendSystemNotification(
+              `Uploading ${pct}% — TeleDrive`,
+              `${file.name} (${Math.round(speedBps / (1024 * 1024) * 10) / 10} MB/s)`,
+              `upload-${localId}`
+            );
+          }
 
           updateJob(localId, {
             uploadedBytes: totalUploaded,
@@ -137,6 +238,7 @@ export function UploadProvider({ children }) {
             const idx = nextChunkIdx;
             nextChunkIdx += 1;
             if (idx >= totalChunks) return;
+            if (alreadyDoneSet.has(idx)) continue;
 
             const start = idx * CHUNK_SIZE;
             const end = Math.min(file.size, start + CHUNK_SIZE);
@@ -171,10 +273,10 @@ export function UploadProvider({ children }) {
           updateJob(localId, { status: 'done', phase: 'Completed', cloudPercent: 100, file: compRes.file });
           notifyComplete(compRes.file);
           showToast(`${file.name} uploaded to TeleDrive Cloud`, 'success');
+          sendSystemNotification('Upload Complete ✓', `${file.name} is saved to TeleDrive Cloud.`, `upload-${localId}`);
           return;
         }
 
-        // Poll if finalizing asynchronously
         let done = false;
         while (!done && !cancelledRef.current.has(localId)) {
           await new Promise((r) => setTimeout(r, 800));
@@ -184,6 +286,7 @@ export function UploadProvider({ children }) {
             updateJob(localId, { status: 'done', phase: 'Completed', cloudPercent: 100, file: st.file });
             notifyComplete(st.file);
             showToast(`${file.name} uploaded to TeleDrive Cloud`, 'success');
+            sendSystemNotification('Upload Complete ✓', `${file.name} is saved to TeleDrive Cloud.`, `upload-${localId}`);
           } else if (st.status === 'error') {
             throw new Error(st.error || 'Cloud transfer failed');
           }
@@ -195,6 +298,7 @@ export function UploadProvider({ children }) {
         if (!cancelledRef.current.has(localId)) {
           updateJob(localId, { status: 'error', phase: err.message || 'Upload failed', error: err.message });
           showToast(`Upload failed (${file.name}): ${err.message}`, 'error');
+          sendSystemNotification('Upload Failed', `${file.name}: ${err.message}`, `upload-${localId}`);
         }
       }
     },
@@ -255,13 +359,12 @@ export function UploadProvider({ children }) {
     [enqueueItems]
   );
 
-  // Full Folder Upload (creates nested subfolders top-down then queues all files)
   const startFolderUpload = useCallback(
     async (fileList, rootParentFolderId = null) => {
       const files = Array.from(fileList || []);
       if (files.length === 0) return;
 
-      const folderCache = new Map(); // relativeDirPath -> folderId
+      const folderCache = new Map();
       folderCache.set('', rootParentFolderId || null);
 
       const getOrCreateFolderPath = async (dirPath) => {
@@ -298,7 +401,7 @@ export function UploadProvider({ children }) {
           const targetFolderId = await getOrCreateFolderPath(dirPath);
           items.push({ file, folderId: targetFolderId, displayPath: relPath });
         }
-        notifyComplete(null); // refresh folders in workspace right away
+        notifyComplete(null);
         enqueueItems(items);
       } catch (err) {
         showToast(err.message || 'Failed to prepare folder upload', 'error');
@@ -345,6 +448,8 @@ export function UploadProvider({ children }) {
         activeCount,
         isModalOpen,
         setIsModalOpen,
+        notifPermission,
+        requestNotificationPermission,
         startUploads,
         startFolderUpload,
         cancelJob,

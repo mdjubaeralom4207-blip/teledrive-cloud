@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Plus,
@@ -13,6 +13,8 @@ import {
   Settings,
   X,
   Send,
+  RefreshCw,
+  Smartphone,
 } from 'lucide-react';
 import TeleDriveLogo from './TeleDriveLogo';
 import { formatBytes } from '../utils/format';
@@ -25,11 +27,30 @@ export default function Sidebar({
   onNewFolder,
   onOpenUpload,
   onOpenImport,
+  onSyncChannel,
+  syncingChannel,
   user,
   storageBytes,
 }) {
   const navigate = useNavigate();
   const [newMenuOpen, setNewMenuOpen] = useState(false);
+  const [installPrompt, setInstallPrompt] = useState(null);
+
+  useEffect(() => {
+    const handler = (e) => {
+      e.preventDefault();
+      setInstallPrompt(e);
+    };
+    window.addEventListener('beforeinstallprompt', handler);
+    return () => window.removeEventListener('beforeinstallprompt', handler);
+  }, []);
+
+  const handleInstallApp = async () => {
+    if (!installPrompt) return;
+    installPrompt.prompt();
+    await installPrompt.userChoice;
+    setInstallPrompt(null);
+  };
 
   const navItems = [
     { id: 'drive', label: 'My Drive', icon: HardDrive },
@@ -47,7 +68,6 @@ export default function Sidebar({
 
   return (
     <>
-      {/* Mobile Backdrop */}
       {open && (
         <div
           onClick={onClose}
@@ -104,6 +124,16 @@ export default function Sidebar({
                 <Link2 className="w-4 h-4 text-indigo-500" />
                 Import via Stream / Channel Link
               </button>
+              {user?.tgConnected && (
+                <button
+                  onClick={() => handleAction(onSyncChannel)}
+                  disabled={syncingChannel}
+                  className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5 border-t border-slate-100 dark:border-slate-800"
+                >
+                  <RefreshCw className={`w-4 h-4 text-emerald-500 ${syncingChannel ? 'animate-spin' : ''}`} />
+                  Sync {user.tgStorageChatTitle || 'Channel'}
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -142,6 +172,16 @@ export default function Sidebar({
             <Settings className="w-4 h-4 shrink-0" />
             <span>Account Settings</span>
           </button>
+
+          {installPrompt && (
+            <button
+              onClick={handleInstallApp}
+              className="w-full px-3 py-2.5 rounded-xl flex items-center gap-3 text-xs sm:text-sm font-semibold text-blue-600 dark:text-blue-400 bg-blue-50/80 dark:bg-blue-950/40 hover:bg-blue-100 dark:hover:bg-blue-950/70 transition mt-2"
+            >
+              <Smartphone className="w-4 h-4 shrink-0" />
+              <span>Install Mobile / Desktop App</span>
+            </button>
+          )}
         </nav>
 
         {/* Bottom Storage & Cloud Node Status */}

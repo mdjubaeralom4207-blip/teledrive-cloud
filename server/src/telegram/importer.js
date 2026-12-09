@@ -3,7 +3,7 @@ const { Api } = require('telegram');
 const { v4: uuidv4 } = require('uuid');
 const { getDb } = require('../db');
 const { generateToken } = require('../crypto');
-const { getClientForUser } = require('./manager');
+const { getClientForUser, resolveEntityWithFallback } = require('./manager');
 
 function parseTelegramPostLink(url) {
   const raw = String(url || '').trim();
@@ -134,4 +134,82 @@ async function importTelegramLink({ userId, url, folderId }) {
   };
 }
 
-module.exports = { importTelegramLink, parseTelegramPostLink };
+async function syncStorageChannel({ userId, folderId = null, limit = 50 }) {
+  const client = await getClientForUser(userId);
+  if (!client) {
+    throw new Error('Please connect your Telegram account in Account Settings first');
+  }
+
+  const db = getDb();
+  const userRes = await db.execute({
+    sql: 'SELECT tg_storage_chat_id, tg_storage_chat_title FROM users WHERE id = ?',
+    args: [userId],
+  });
+  const targetChatId = userRes.rows[0]?.tg_storage_chat_id || 'me';
+  const channelTitle = userRes.rows[0]?.tg_storage_chat_title || 'Saved Messages';
+
+  const entity = await resolveEntityWithFallback(client, targetChatId);
+  const messages = await client.getMessages(entity, {
+    limit: Math.min(100, Math.max(1, Number(limit) || 50)),
+  });
+
+  const existingRes = await db.execute({
+    sql: 'SELECT tg_message_id FROM files WHERE user_id = ? AND tg_chat_id = ? AND tg_message_id IS NOT NULL',
+    args: [userId, targetChatId],
+  });
+  const existingMsgIds = new Set(existingRes.rows.map((r) => Number(r.tg_message_id)));
+
+  let syncedCount = 0;
+  let skippedCount = 0;
+  const addedFiles = [];
+
+  for (const msg of messages || []) {
+    if (!msg || !msg.media) continue;
+    if (existingMsgIds.has(Number(msg.id))) {
+      skippedCount += 1;
+      continue;
+    }
+
+    const meta = extractMediaMetadata(msg, `Telegram_Media_${msg.id}`);
+    if (!meta) continue;
+
+    const fileId = uuidv4();
+    const shareToken = generateToken(12);
+    const now = msg.date ? new Date(msg.date * 1000).toISOString() : new Date().toISOString();
+
+    await db.execute({
+      sql: `INSERT INTO files (
+        id, user_id, folder_id, name, mime_type, size, duration, storage_type,
+        tg_chat_id, tg_message_id, is_imported, is_starred, is_trashed,
+        share_token, share_access, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'telegram', ?, ?, 1, 0, 0, ?, 'restricted', ?)`,
+      args: [
+        fileId,
+        userId,
+        folderId || null,
+        meta.name,
+        meta.mimeType,
+        meta.size,
+        meta.duration,
+        targetChatId,
+        msg.id,
+        shareToken,
+        now,
+      ],
+    });
+
+    existingMsgIds.add(Number(msg.id));
+    syncedCount += 1;
+    const rowRes = await db.execute({ sql: 'SELECT * FROM files WHERE id = ?', args: [fileId] });
+    if (rowRes.rows[0]) addedFiles.push(rowRes.rows[0]);
+  }
+
+  return {
+    syncedCount,
+    skippedCount,
+    channelTitle,
+    files: addedFiles,
+  };
+}
+
+module.exports = { importTelegramLink, parseTelegramPostLink, syncStorageChannel };

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Menu,
@@ -31,6 +31,9 @@ import {
   Send,
   LogOut,
   Settings,
+  CheckSquare,
+  Square,
+  X,
 } from 'lucide-react';
 import Sidebar from '../components/Sidebar';
 import MobileBottomNav from '../components/MobileBottomNav';
@@ -76,28 +79,37 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
   const { showToast } = useToast();
   const { activeCount, setIsModalOpen, isModalOpen, subscribeComplete } = useUpload();
 
+  const searchInputRef = useRef(null);
+  const longPressTimerRef = useRef(null);
+
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [section, setSection] = useState('drive');
   const [currentFolderId, setCurrentFolderId] = useState(null);
   const [breadcrumbs, setBreadcrumbs] = useState([]);
   const [category, setCategory] = useState('all');
   const [search, setSearch] = useState('');
-  const [viewMode, setViewMode] = useState('grid'); // grid | list
+  const [sort, setSort] = useState('date-desc');
+  const [viewMode, setViewMode] = useState('grid');
   const [avatarMenuOpen, setAvatarMenuOpen] = useState(false);
 
   const [folders, setFolders] = useState([]);
   const [files, setFiles] = useState([]);
   const [storageBytes, setStorageBytes] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [syncingChannel, setSyncingChannel] = useState(false);
 
-  // Active item menus & modals
+  // Multi-select & bulk actions
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState(new Set());
+
+  // Modals
   const [openMenuKey, setOpenMenuKey] = useState(null);
   const [newFolderOpen, setNewFolderOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [playerFile, setPlayerFile] = useState(null);
-  const [shareFile, setShareFile] = useState(null);
-  const [renameTarget, setRenameTarget] = useState(null); // { item, kind }
-  const [moveFile, setMoveFile] = useState(null);
+  const [shareTarget, setShareTarget] = useState(null); // { item, kind }
+  const [renameTarget, setRenameTarget] = useState(null);
+  const [moveTarget, setMoveTarget] = useState(null); // { file, bulkFileIds }
   const [infoFile, setInfoFile] = useState(null);
 
   const loadWorkspace = useCallback(async () => {
@@ -107,7 +119,7 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
       if (currentFolderId && section === 'drive') fParams.set('parentId', currentFolderId);
       if (search.trim()) fParams.set('search', search.trim());
 
-      const fileParams = new URLSearchParams({ section, category });
+      const fileParams = new URLSearchParams({ section, category, sort });
       if (currentFolderId && section === 'drive') fileParams.set('folderId', currentFolderId);
       if (search.trim()) fileParams.set('search', search.trim());
 
@@ -132,7 +144,7 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
     } finally {
       setLoading(false);
     }
-  }, [section, currentFolderId, category, search, showToast]);
+  }, [section, currentFolderId, category, search, sort, showToast]);
 
   useEffect(() => {
     loadWorkspace();
@@ -144,7 +156,6 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
     });
   }, [subscribeComplete, loadWorkspace]);
 
-  // Close menus on outside click
   useEffect(() => {
     const handler = () => {
       setOpenMenuKey(null);
@@ -154,10 +165,99 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
     return () => window.removeEventListener('click', handler);
   }, []);
 
+  // Ctrl+K search shortcut
+  useEffect(() => {
+    const onKey = (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
   const handleSelectSection = (sec) => {
     setSection(sec);
     setCurrentFolderId(null);
     setBreadcrumbs([]);
+    setSelectMode(false);
+    setSelectedIds(new Set());
+  };
+
+  const toggleSelectFile = (fileId) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(fileId)) next.delete(fileId);
+      else next.add(fileId);
+      return next;
+    });
+  };
+
+  const handleBulkAction = async (action) => {
+    const fileIds = Array.from(selectedIds);
+    if (fileIds.length === 0) return;
+
+    if (action === 'move') {
+      setMoveTarget({ bulkFileIds: fileIds });
+      return;
+    }
+
+    try {
+      await apiFetch('/files/bulk', {
+        method: 'POST',
+        body: { fileIds, action },
+      });
+      showToast(
+        action === 'delete'
+          ? `Deleted ${fileIds.length} file(s)`
+          : action === 'restore'
+          ? `Restored ${fileIds.length} file(s)`
+          : action === 'trash'
+          ? `Moved ${fileIds.length} file(s) to Trash`
+          : `Updated ${fileIds.length} file(s)`,
+        'success'
+      );
+      setSelectedIds(new Set());
+      setSelectMode(false);
+      loadWorkspace();
+    } catch (err) {
+      showToast(err.message || 'Bulk action failed', 'error');
+    }
+  };
+
+  const handleEmptyTrash = async () => {
+    if (!window.confirm('Permanently delete all items in Trash? This cannot be undone.')) return;
+    try {
+      const res = await apiFetch('/files/trash/empty', { method: 'DELETE' });
+      showToast(`Trash emptied (${res.deletedFiles} files removed)`, 'info');
+      setSelectedIds(new Set());
+      setSelectMode(false);
+      loadWorkspace();
+    } catch (err) {
+      showToast(err.message || 'Failed to empty trash', 'error');
+    }
+  };
+
+  const handleSyncChannel = async () => {
+    setSyncingChannel(true);
+    try {
+      const res = await apiFetch('/files/sync-channel', {
+        method: 'POST',
+        body: { folderId: section === 'drive' ? currentFolderId : null, limit: 50 },
+      });
+      showToast(
+        res.syncedCount > 0
+          ? `Synced ${res.syncedCount} new file(s) from ${res.channelTitle}!`
+          : `All recent files in ${res.channelTitle} are already synced.`,
+        res.syncedCount > 0 ? 'success' : 'info'
+      );
+      loadWorkspace();
+    } catch (err) {
+      showToast(err.message || 'Failed to sync channel', 'error');
+    } finally {
+      setSyncingChannel(false);
+    }
   };
 
   const handleToggleStar = async (item, kind = 'file') => {
@@ -208,6 +308,32 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
   const renderFileThumb = (file) => {
     const kind = getFileKind(file.mime_type);
     const dur = formatDuration(file.duration);
+
+    if (file.thumbnail) {
+      return (
+        <div className="relative aspect-[16/10] bg-slate-900 overflow-hidden flex items-center justify-center">
+          <img src={file.thumbnail} alt={file.name} className="w-full h-full object-cover" />
+          {kind === 'video' && (
+            <div className="absolute inset-0 bg-black/25 flex items-center justify-center">
+              <div className="w-10 h-10 rounded-full bg-black/60 border border-white/40 flex items-center justify-center text-white">
+                <Play className="w-4 h-4 fill-white ml-0.5" />
+              </div>
+            </div>
+          )}
+          {Boolean(file.is_imported) && (
+            <span className="absolute bottom-2 left-2 px-2 py-0.5 rounded bg-indigo-600/90 text-white text-[9px] font-bold tracking-wider uppercase flex items-center gap-1">
+              <Film className="w-2.5 h-2.5" />
+              FAST STREAM
+            </span>
+          )}
+          {dur && (
+            <span className="absolute bottom-2 right-2 px-1.5 py-0.5 rounded bg-black/80 text-white text-[10px] font-mono">
+              {dur}
+            </span>
+          )}
+        </div>
+      );
+    }
 
     if (kind === 'photo') {
       return (
@@ -260,11 +386,13 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
         onNewFolder={() => setNewFolderOpen(true)}
         onOpenUpload={() => setIsModalOpen(true)}
         onOpenImport={() => setImportOpen(true)}
+        onSyncChannel={handleSyncChannel}
+        syncingChannel={syncingChannel}
         user={user}
         storageBytes={storageBytes}
       />
 
-      <div className="flex-1 min-w-0 flex flex-col pb-16 lg:pb-0">
+      <div className="flex-1 min-w-0 flex flex-col pb-20 lg:pb-0">
         {/* Top Bar */}
         <header className="sticky top-0 z-20 h-14 px-3 sm:px-6 bg-white/95 dark:bg-[#0d1424]/95 border-b border-slate-200 dark:border-slate-800 backdrop-blur-md flex items-center gap-2 sm:gap-4">
           <button
@@ -278,19 +406,18 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
             <Send className="w-4 h-4 -translate-x-0.5 translate-y-0.5" />
           </div>
 
-          {/* Search */}
           <div className="flex-1 max-w-xl relative">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
+              ref={searchInputRef}
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search files..."
+              placeholder="Search files... (Ctrl+K)"
               className="w-full pl-9 pr-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-transparent focus:border-blue-500 text-xs sm:text-sm text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none"
             />
           </div>
 
-          {/* Right Action Icons */}
           <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
             <button
               onClick={loadWorkspace}
@@ -361,35 +488,98 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
           </div>
         </header>
 
-        {/* Subheader: Breadcrumbs + Category Pills */}
+        {/* Subheader: Breadcrumbs + Controls + Category Pills */}
         <div className="px-4 sm:px-6 pt-3 pb-2 bg-white dark:bg-[#0d1424] border-b border-slate-200 dark:border-slate-800/80 space-y-2.5">
-          <div className="flex items-center gap-1.5 text-xs sm:text-sm font-semibold overflow-x-auto no-scrollbar">
-            <button
-              onClick={() => setCurrentFolderId(null)}
-              className={`hover:text-blue-600 transition shrink-0 ${
-                breadcrumbs.length === 0
-                  ? 'text-slate-900 dark:text-white'
-                  : 'text-slate-500 dark:text-slate-400'
-              }`}
-            >
-              {SECTION_LABELS[section] || 'My Drive'}
-            </button>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-xs sm:text-sm font-semibold overflow-x-auto no-scrollbar">
+              <button
+                onClick={() => setCurrentFolderId(null)}
+                className={`hover:text-blue-600 transition shrink-0 ${
+                  breadcrumbs.length === 0
+                    ? 'text-slate-900 dark:text-white'
+                    : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                {SECTION_LABELS[section] || 'My Drive'}
+              </button>
 
-            {breadcrumbs.map((bc, idx) => (
-              <React.Fragment key={bc.id}>
-                <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              {breadcrumbs.map((bc, idx) => (
+                <React.Fragment key={bc.id}>
+                  <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  <button
+                    onClick={() => setCurrentFolderId(bc.id)}
+                    className={`truncate max-w-[160px] hover:text-blue-600 transition ${
+                      idx === breadcrumbs.length - 1
+                        ? 'text-slate-900 dark:text-white font-bold'
+                        : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    {bc.name}
+                  </button>
+                </React.Fragment>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-2">
+              {user?.tgConnected && section !== 'trash' && (
                 <button
-                  onClick={() => setCurrentFolderId(bc.id)}
-                  className={`truncate max-w-[160px] hover:text-blue-600 transition ${
-                    idx === breadcrumbs.length - 1
-                      ? 'text-slate-900 dark:text-white font-bold'
-                      : 'text-slate-500 dark:text-slate-400'
+                  onClick={handleSyncChannel}
+                  disabled={syncingChannel}
+                  className="px-2.5 py-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/60 text-emerald-700 dark:text-emerald-300 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 disabled:opacity-60"
+                  title={`Sync files sent in ${user.tgStorageChatTitle || 'Telegram'}`}
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${syncingChannel ? 'animate-spin' : ''}`} />
+                  <span className="hidden sm:inline">
+                    Sync {user.tgStorageChatTitle || 'Channel'}
+                  </span>
+                  <span className="sm:hidden">Sync</span>
+                </button>
+              )}
+
+              {section === 'trash' && (files.length > 0 || folders.length > 0) && (
+                <button
+                  onClick={handleEmptyTrash}
+                  className="px-2.5 py-1.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/60 text-rose-600 dark:text-rose-400 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-rose-100"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Empty Trash
+                </button>
+              )}
+
+              {files.length > 0 && (
+                <button
+                  onClick={() => {
+                    if (selectMode) {
+                      setSelectMode(false);
+                      setSelectedIds(new Set());
+                    } else {
+                      setSelectMode(true);
+                    }
+                  }}
+                  className={`px-2.5 py-1.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition ${
+                    selectMode
+                      ? 'bg-blue-600 border-blue-600 text-white'
+                      : 'bg-slate-100 dark:bg-slate-800 border-transparent text-slate-600 dark:text-slate-300'
                   }`}
                 >
-                  {bc.name}
+                  <CheckSquare className="w-3.5 h-3.5" />
+                  {selectMode ? 'Done' : 'Select'}
                 </button>
-              </React.Fragment>
-            ))}
+              )}
+
+              <select
+                value={sort}
+                onChange={(e) => setSort(e.target.value)}
+                className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 focus:outline-none"
+              >
+                <option value="date-desc">Newest</option>
+                <option value="date-asc">Oldest</option>
+                <option value="name-asc">Name A–Z</option>
+                <option value="name-desc">Name Z–A</option>
+                <option value="size-desc">Largest</option>
+                <option value="size-asc">Smallest</option>
+              </select>
+            </div>
           </div>
 
           <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
@@ -495,6 +685,16 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
                               <button
                                 onClick={() => {
                                   setOpenMenuKey(null);
+                                  setShareTarget({ item: folder, kind: 'folder' });
+                                }}
+                                className="w-full px-3.5 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2"
+                              >
+                                <Share2 className="w-3.5 h-3.5 text-blue-500" />
+                                Share / Get link
+                              </button>
+                              <button
+                                onClick={() => {
+                                  setOpenMenuKey(null);
                                   handleToggleStar(folder, 'folder');
                                 }}
                                 className="w-full px-3.5 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2"
@@ -544,12 +744,41 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
                 <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3 sm:gap-4">
                   {files.map((file) => {
                     const menuKey = `file-${file.id}`;
+                    const isSelected = selectedIds.has(file.id);
                     return (
                       <div
                         key={file.id}
-                        onClick={() => section !== 'trash' && setPlayerFile(file)}
-                        className="relative group rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-blue-500/70 shadow-xs hover:shadow-lg transition cursor-pointer flex flex-col"
+                        onTouchStart={() => {
+                          longPressTimerRef.current = setTimeout(() => {
+                            setSelectMode(true);
+                            setSelectedIds((prev) => new Set(prev).add(file.id));
+                          }, 550);
+                        }}
+                        onTouchEnd={() => clearTimeout(longPressTimerRef.current)}
+                        onTouchMove={() => clearTimeout(longPressTimerRef.current)}
+                        onClick={() => {
+                          if (selectMode) {
+                            toggleSelectFile(file.id);
+                          } else if (section !== 'trash') {
+                            setPlayerFile(file);
+                          }
+                        }}
+                        className={`relative group rounded-2xl bg-white dark:bg-slate-900 border transition cursor-pointer flex flex-col ${
+                          isSelected
+                            ? 'border-blue-600 ring-2 ring-blue-500/40 shadow-lg'
+                            : 'border-slate-200 dark:border-slate-800 hover:border-blue-500/70 shadow-xs hover:shadow-lg'
+                        }`}
                       >
+                        {selectMode && (
+                          <div className="absolute top-2 left-2 z-20 p-1 rounded-lg bg-slate-900/80 text-white">
+                            {isSelected ? (
+                              <CheckSquare className="w-4 h-4 text-blue-400" />
+                            ) : (
+                              <Square className="w-4 h-4 text-slate-300" />
+                            )}
+                          </div>
+                        )}
+
                         <div className="rounded-t-2xl overflow-hidden">{renderFileThumb(file)}</div>
 
                         <div className="p-3 flex items-start justify-between gap-1.5">
@@ -562,18 +791,20 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
                               <span>{formatDateShort(file.created_at)}</span>
                             </div>
                           </div>
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setOpenMenuKey(openMenuKey === menuKey ? null : menuKey);
-                            }}
-                            className="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
-                          >
-                            <MoreVertical className="w-4 h-4" />
-                          </button>
+                          {!selectMode && (
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setOpenMenuKey(openMenuKey === menuKey ? null : menuKey);
+                              }}
+                              className="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+                            >
+                              <MoreVertical className="w-4 h-4" />
+                            </button>
+                          )}
                         </div>
 
-                        {openMenuKey === menuKey && (
+                        {openMenuKey === menuKey && !selectMode && (
                           <div
                             onClick={(e) => e.stopPropagation()}
                             className="absolute right-2 bottom-10 z-30 w-48 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl overflow-hidden text-xs"
@@ -624,7 +855,7 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
                                 <button
                                   onClick={() => {
                                     setOpenMenuKey(null);
-                                    setShareFile(file);
+                                    setShareTarget({ item: file, kind: 'file' });
                                   }}
                                   className="w-full px-3.5 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5"
                                 >
@@ -654,7 +885,7 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
                                 <button
                                   onClick={() => {
                                     setOpenMenuKey(null);
-                                    setMoveFile(file);
+                                    setMoveTarget({ file });
                                   }}
                                   className="w-full px-3.5 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5"
                                 >
@@ -691,38 +922,56 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
                 </div>
               ) : (
                 <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
-                  {files.map((file) => (
-                    <div
-                      key={file.id}
-                      onClick={() => section !== 'trash' && setPlayerFile(file)}
-                      className="px-4 py-3 flex items-center justify-between gap-3 hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer"
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <Play className="w-4 h-4 text-blue-600 shrink-0" />
-                        <span className="text-xs sm:text-sm font-semibold truncate">{file.name}</span>
+                  {files.map((file) => {
+                    const isSelected = selectedIds.has(file.id);
+                    return (
+                      <div
+                        key={file.id}
+                        onClick={() => {
+                          if (selectMode) toggleSelectFile(file.id);
+                          else if (section !== 'trash') setPlayerFile(file);
+                        }}
+                        className={`px-4 py-3 flex items-center justify-between gap-3 cursor-pointer ${
+                          isSelected
+                            ? 'bg-blue-50 dark:bg-blue-950/40'
+                            : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                        }`}
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          {selectMode ? (
+                            isSelected ? (
+                              <CheckSquare className="w-4 h-4 text-blue-600 shrink-0" />
+                            ) : (
+                              <Square className="w-4 h-4 text-slate-400 shrink-0" />
+                            )
+                          ) : (
+                            <Play className="w-4 h-4 text-blue-600 shrink-0" />
+                          )}
+                          <span className="text-xs sm:text-sm font-semibold truncate">{file.name}</span>
+                        </div>
+                        <div className="flex items-center gap-4 text-xs text-slate-400 shrink-0">
+                          <span>{formatBytes(file.size)}</span>
+                          <span className="hidden sm:inline">{formatDateShort(file.created_at)}</span>
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setShareTarget({ item: file, kind: 'file' });
+                            }}
+                            className="p-1.5 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-500"
+                            title="Share"
+                          >
+                            <Share2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
-                      <div className="flex items-center gap-4 text-xs text-slate-400 shrink-0">
-                        <span>{formatBytes(file.size)}</span>
-                        <span className="hidden sm:inline">{formatDateShort(file.created_at)}</span>
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setShareFile(file);
-                          }}
-                          className="p-1.5 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-500"
-                          title="Share"
-                        >
-                          <Share2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </section>
           )}
 
-          {/* Empty State (Matches Video 03:56 & 05:08) */}
+          {/* Empty State */}
           {!loading && folders.length === 0 && files.length === 0 && (
             <div className="py-16 px-4 text-center max-w-md mx-auto">
               <div className="w-16 h-16 rounded-2xl bg-slate-100 dark:bg-slate-800/80 flex items-center justify-center mx-auto mb-4 text-slate-400">
@@ -738,7 +987,7 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
               <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1.5 mb-6 leading-relaxed">
                 {section === 'trash'
                   ? 'Files and folders moved to trash will appear here.'
-                  : 'Upload files to your TeleDrive Cloud storage or import media links directly from your subscribed Telegram channels.'}
+                  : 'Upload files or full folders to your TeleDrive Cloud storage, or sync media from your Telegram channel.'}
               </p>
 
               {section !== 'trash' && (
@@ -748,10 +997,10 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
                     className="px-6 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs sm:text-sm font-semibold shadow-lg shadow-blue-600/25 inline-flex items-center gap-2 transition"
                   >
                     <UploadCloud className="w-4 h-4" />
-                    Upload File to Telegram
+                    Upload Files / Folder
                   </button>
 
-                  <div className="flex items-center gap-2.5">
+                  <div className="flex flex-wrap justify-center items-center gap-2.5">
                     <button
                       onClick={() => setImportOpen(true)}
                       className="px-3.5 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 hover:border-blue-400"
@@ -773,6 +1022,65 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
           )}
         </main>
       </div>
+
+      {/* Multi-Select Floating Bulk Action Bar */}
+      {selectMode && selectedIds.size > 0 && (
+        <div className="fixed bottom-20 lg:bottom-6 left-1/2 -translate-x-1/2 z-40 px-4 py-2.5 rounded-2xl bg-slate-900 text-white border border-slate-700 shadow-2xl flex items-center gap-2 sm:gap-3 text-xs font-semibold max-w-[95vw] overflow-x-auto">
+          <span className="text-blue-400 shrink-0">{selectedIds.size} selected</span>
+          <button
+            onClick={() => setSelectedIds(new Set(files.map((f) => f.id)))}
+            className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 shrink-0"
+          >
+            Select All
+          </button>
+          {section === 'trash' ? (
+            <>
+              <button
+                onClick={() => handleBulkAction('restore')}
+                className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 shrink-0"
+              >
+                Restore
+              </button>
+              <button
+                onClick={() => handleBulkAction('delete')}
+                className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 shrink-0"
+              >
+                Delete Forever
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                onClick={() => handleBulkAction('star')}
+                className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 shrink-0"
+              >
+                Star
+              </button>
+              <button
+                onClick={() => handleBulkAction('move')}
+                className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 shrink-0"
+              >
+                Move
+              </button>
+              <button
+                onClick={() => handleBulkAction('trash')}
+                className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 shrink-0"
+              >
+                Trash
+              </button>
+            </>
+          )}
+          <button
+            onClick={() => {
+              setSelectMode(false);
+              setSelectedIds(new Set());
+            }}
+            className="p-1 text-slate-400 hover:text-white shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Background Upload Floating Pill */}
       {activeCount > 0 && !isModalOpen && (
@@ -819,14 +1127,15 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
         onClose={() => setPlayerFile(null)}
         onShare={(f) => {
           setPlayerFile(null);
-          setShareFile(f);
+          setShareTarget({ item: f, kind: 'file' });
         }}
         onToggleStar={(f) => handleToggleStar(f, 'file')}
       />
 
       <ShareModal
-        file={shareFile}
-        onClose={() => setShareFile(null)}
+        item={shareTarget?.item}
+        kind={shareTarget?.kind}
+        onClose={() => setShareTarget(null)}
         onUpdated={loadWorkspace}
       />
 
@@ -838,9 +1147,14 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
       />
 
       <MoveModal
-        file={moveFile}
-        onClose={() => setMoveFile(null)}
-        onMoved={loadWorkspace}
+        file={moveTarget?.file}
+        bulkFileIds={moveTarget?.bulkFileIds}
+        onClose={() => setMoveTarget(null)}
+        onMoved={() => {
+          setSelectedIds(new Set());
+          setSelectMode(false);
+          loadWorkspace();
+        }}
       />
 
       <FileInfoModal file={infoFile} onClose={() => setInfoFile(null)} />

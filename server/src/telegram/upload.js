@@ -22,12 +22,18 @@ const LARGE_FILE_THRESHOLD = 10 * 1024 * 1024; // 10 MB
 const MTPROTO_PART_WORKERS = 4;
 
 const uploadJobs = new Map();
+const fingerprintToUploadId = new Map(); // `${userId}:${fingerprint}` -> uploadId
 
-// Periodically prune finished/errored jobs older than 30 minutes
+// Prune finished/errored jobs after 30 mins; keep interrupted resumable jobs up to 12 hours
 setInterval(() => {
-  const cutoff = Date.now() - 30 * 60 * 1000;
+  const now = Date.now();
+  const doneCutoff = now - 30 * 60 * 1000;
+  const resumeCutoff = now - 12 * 60 * 60 * 1000;
   for (const [id, job] of uploadJobs.entries()) {
-    if (job.status !== 'uploading' && job.status !== 'finalizing' && job.createdAt < cutoff) {
+    const isFinished = job.status !== 'uploading' && job.status !== 'finalizing';
+    if ((isFinished && job.createdAt < doneCutoff) || job.createdAt < resumeCutoff) {
+      if (job.fpKey) fingerprintToUploadId.delete(job.fpKey);
+      if (job.tempPath) fs.promises.unlink(job.tempPath).catch(() => {});
       uploadJobs.delete(id);
     }
   }
@@ -49,11 +55,33 @@ async function resolveUserTargetChatId(userId) {
   return 'me';
 }
 
-async function initUpload({ userId, folderId, name, size, mimeType, totalChunks, chunkSize }) {
+async function initUpload({ userId, folderId, name, size, mimeType, totalChunks, chunkSize, fingerprint, thumbnail, duration }) {
   const MAX_SIZE = 2 * 1024 * 1024 * 1024; // 2 GB
   const numSize = Number(size) || 0;
   if (numSize > MAX_SIZE) {
     throw new Error('File exceeds the 2.0 GB single-file limit');
+  }
+
+  const safeThumb = typeof thumbnail === 'string' && thumbnail.startsWith('data:image/') && thumbnail.length <= 85000 ? thumbnail : null;
+  const safeDuration = Math.max(0, Math.round(Number(duration) || 0));
+  const fpKey = fingerprint ? `${userId}:${String(fingerprint).slice(0, 200)}` : null;
+
+  // Resumable Upload check
+  if (fpKey && fingerprintToUploadId.has(fpKey)) {
+    const existingId = fingerprintToUploadId.get(fpKey);
+    const existing = uploadJobs.get(existingId);
+    if (existing && existing.userId === userId && existing.status === 'uploading') {
+      if (safeThumb && !existing.thumbnail) existing.thumbnail = safeThumb;
+      if (safeDuration && !existing.duration) existing.duration = safeDuration;
+      return {
+        uploadId: existing.uploadId,
+        status: existing.status,
+        mode: existing.mode,
+        resumed: true,
+        uploadedChunks: Array.from(existing.receivedChunks),
+      };
+    }
+    fingerprintToUploadId.delete(fpKey);
   }
 
   const uploadId = uuidv4();
@@ -73,12 +101,15 @@ async function initUpload({ userId, folderId, name, size, mimeType, totalChunks,
 
     const job = {
       uploadId,
+      fpKey,
       mode: 'telegram_direct',
       userId,
       folderId: folderId || null,
       name: safeName,
       size: numSize,
       mimeType: resolvedMime,
+      thumbnail: safeThumb,
+      duration: safeDuration,
       chunkSize: effectiveChunkSize,
       totalChunks: Number(totalChunks) || 1,
       receivedChunks: new Set(),
@@ -96,7 +127,8 @@ async function initUpload({ userId, folderId, name, size, mimeType, totalChunks,
     };
 
     uploadJobs.set(uploadId, job);
-    return { uploadId, status: job.status, mode: job.mode };
+    if (fpKey) fingerprintToUploadId.set(fpKey, uploadId);
+    return { uploadId, status: job.status, mode: job.mode, resumed: false, uploadedChunks: [] };
   }
 
   // Local fallback (when Telegram is disconnected or 0-byte file)
@@ -105,12 +137,15 @@ async function initUpload({ userId, folderId, name, size, mimeType, totalChunks,
 
   const job = {
     uploadId,
+    fpKey,
     mode: 'local',
     userId,
     folderId: folderId || null,
     name: safeName,
     size: numSize,
     mimeType: resolvedMime,
+    thumbnail: safeThumb,
+    duration: safeDuration,
     chunkSize: effectiveChunkSize,
     totalChunks: Number(totalChunks) || 1,
     receivedChunks: new Set(),
@@ -123,7 +158,8 @@ async function initUpload({ userId, folderId, name, size, mimeType, totalChunks,
   };
 
   uploadJobs.set(uploadId, job);
-  return { uploadId, status: job.status, mode: job.mode };
+  if (fpKey) fingerprintToUploadId.set(fpKey, uploadId);
+  return { uploadId, status: job.status, mode: job.mode, resumed: false, uploadedChunks: [] };
 }
 
 async function sendTelegramPartWithRetry(client, requestObj) {
@@ -283,10 +319,10 @@ async function completeUpload(uploadId) {
 
       await db.execute({
         sql: `INSERT INTO files (
-          id, user_id, folder_id, name, mime_type, size, duration, storage_type,
+          id, user_id, folder_id, name, mime_type, size, duration, thumbnail, storage_type,
           tg_chat_id, tg_message_id, is_imported, is_starred, is_trashed,
           share_token, share_access, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 0, 'telegram', ?, ?, 0, 0, 0, ?, 'restricted', ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'telegram', ?, ?, 0, 0, 0, ?, 'restricted', ?)`,
         args: [
           fileId,
           job.userId,
@@ -294,6 +330,8 @@ async function completeUpload(uploadId) {
           job.name,
           job.mimeType,
           actualSize,
+          job.duration || 0,
+          job.thumbnail || null,
           tgChatId,
           sentMsg.id,
           shareToken,
@@ -314,10 +352,10 @@ async function completeUpload(uploadId) {
 
       await db.execute({
         sql: `INSERT INTO files (
-          id, user_id, folder_id, name, mime_type, size, duration, storage_type,
+          id, user_id, folder_id, name, mime_type, size, duration, thumbnail, storage_type,
           local_path, is_imported, is_starred, is_trashed,
           share_token, share_access, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 0, 'local', ?, 0, 0, 0, ?, 'restricted', ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'local', ?, 0, 0, 0, ?, 'restricted', ?)`,
         args: [
           fileId,
           job.userId,
@@ -325,6 +363,8 @@ async function completeUpload(uploadId) {
           job.name,
           job.mimeType,
           actualSize,
+          job.duration || 0,
+          job.thumbnail || null,
           destPath,
           shareToken,
           now,
@@ -332,6 +372,7 @@ async function completeUpload(uploadId) {
       });
     }
 
+    if (job.fpKey) fingerprintToUploadId.delete(job.fpKey);
     const rowRes = await db.execute({ sql: 'SELECT * FROM files WHERE id = ?', args: [fileId] });
     job.tgProgress = 100;
     job.status = 'done';
@@ -364,6 +405,7 @@ async function cancelUpload(uploadId) {
   const job = uploadJobs.get(uploadId);
   if (!job) return;
   job.status = 'cancelled';
+  if (job.fpKey) fingerprintToUploadId.delete(job.fpKey);
   if (job.tempPath) {
     await fs.promises.unlink(job.tempPath).catch(() => {});
   }

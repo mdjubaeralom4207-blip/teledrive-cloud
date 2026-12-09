@@ -1,5 +1,16 @@
 import React, { useRef, useState } from 'react';
-import { X, UploadCloud, FolderUp, File, CheckCircle2, AlertCircle, Trash2 } from 'lucide-react';
+import {
+  X,
+  UploadCloud,
+  FolderUp,
+  File,
+  CheckCircle2,
+  AlertCircle,
+  Trash2,
+  Bell,
+  AlertTriangle,
+} from 'lucide-react';
+import { apiFetch } from '../../api/client';
 import { useUpload } from '../../context/UploadContext';
 import { formatBytes } from '../../utils/format';
 
@@ -29,11 +40,14 @@ async function readDroppedEntries(dataTransferItems) {
         new Promise((resolve) => {
           const all = [];
           const step = () => {
-            reader.readEntries((batch) => {
-              if (!batch || batch.length === 0) return resolve(all);
-              all.push(...batch);
-              step();
-            }, () => resolve(all));
+            reader.readEntries(
+              (batch) => {
+                if (!batch || batch.length === 0) return resolve(all);
+                all.push(...batch);
+                step();
+              },
+              () => resolve(all)
+            );
           };
           step();
         });
@@ -59,17 +73,41 @@ export default function UploadModal({ open, onClose, folderId }) {
   const {
     queue,
     activeCount,
+    notifPermission,
+    requestNotificationPermission,
     startUploads,
     startFolderUpload,
     cancelJob,
     cancelAll,
     clearCompleted,
   } = useUpload();
+
   const [dragOver, setDragOver] = useState(false);
+  const [duplicatePrompt, setDuplicatePrompt] = useState(null); // { files, duplicates }
   const fileInputRef = useRef(null);
   const folderInputRef = useRef(null);
 
   if (!open) return null;
+
+  const checkAndStartFiles = async (fileList) => {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+
+    try {
+      const res = await apiFetch('/files/check-duplicates', {
+        method: 'POST',
+        body: { folderId: folderId || null, names: files.map((f) => f.name) },
+      });
+      if (res.duplicates?.length > 0) {
+        setDuplicatePrompt({ files, duplicates: res.duplicates });
+        return;
+      }
+    } catch {
+      // proceed if check fails
+    }
+
+    startUploads(files, folderId);
+  };
 
   const handleDrop = async (e) => {
     e.preventDefault();
@@ -80,13 +118,13 @@ export default function UploadModal({ open, onClose, folderId }) {
         if (hasDirectory) {
           startFolderUpload(files, folderId);
         } else {
-          startUploads(files, folderId);
+          checkAndStartFiles(files);
         }
         return;
       }
     }
     if (e.dataTransfer.files?.length) {
-      startUploads(e.dataTransfer.files, folderId);
+      checkAndStartFiles(e.dataTransfer.files);
     }
   };
 
@@ -99,16 +137,70 @@ export default function UploadModal({ open, onClose, folderId }) {
               Upload Files &amp; Folders to Cloud
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Zero-disk parallel streaming • Up to 2.0 GB per file
+              Resumable zero-disk streaming • Real thumbnails • Up to 2.0 GB/file
             </p>
           </div>
-          <button
-            onClick={onClose}
-            className="text-slate-400 hover:text-slate-600 dark:hover:text-white p-1"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1.5">
+            {notifPermission === 'default' && (
+              <button
+                type="button"
+                onClick={requestNotificationPermission}
+                className="px-2.5 py-1 rounded-lg bg-blue-50 dark:bg-blue-950/50 text-blue-600 dark:text-blue-400 text-[11px] font-semibold inline-flex items-center gap-1 hover:bg-blue-100 dark:hover:bg-blue-900/60"
+                title="Show OS upload notifications"
+              >
+                <Bell className="w-3 h-3" />
+                Notify Me
+              </button>
+            )}
+            <button
+              onClick={onClose}
+              className="text-slate-400 hover:text-slate-600 dark:hover:text-white p-1"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
+
+        {/* Duplicate Warning Banner */}
+        {duplicatePrompt && (
+          <div className="mb-3 p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700/60 text-xs space-y-2">
+            <div className="flex items-start gap-2 text-amber-800 dark:text-amber-300 font-semibold">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                {duplicatePrompt.duplicates.length} file(s) already exist in this folder:{' '}
+                {duplicatePrompt.duplicates.slice(0, 3).join(', ')}
+                {duplicatePrompt.duplicates.length > 3 ? '...' : ''}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 justify-end">
+              <button
+                type="button"
+                onClick={() => {
+                  const dupSet = new Set(duplicatePrompt.duplicates.map((d) => d.toLowerCase()));
+                  const filtered = duplicatePrompt.files.filter(
+                    (f) => !dupSet.has(f.name.toLowerCase())
+                  );
+                  setDuplicatePrompt(null);
+                  if (filtered.length > 0) startUploads(filtered, folderId);
+                }}
+                className="px-3 py-1.5 rounded-lg bg-slate-200 dark:bg-slate-800 text-slate-800 dark:text-slate-200 font-semibold"
+              >
+                Skip Duplicates
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const allFiles = duplicatePrompt.files;
+                  setDuplicatePrompt(null);
+                  startUploads(allFiles, folderId);
+                }}
+                className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold"
+              >
+                Upload Anyway
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Dropzone */}
         <div
@@ -130,7 +222,7 @@ export default function UploadModal({ open, onClose, folderId }) {
             multiple
             hidden
             onChange={(e) => {
-              if (e.target.files?.length) startUploads(e.target.files, folderId);
+              if (e.target.files?.length) checkAndStartFiles(e.target.files);
               e.target.value = '';
             }}
           />
@@ -154,7 +246,7 @@ export default function UploadModal({ open, onClose, folderId }) {
             Drag &amp; drop files or an entire folder here
           </div>
           <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 mb-4">
-            Supports videos, photos, PDFs, HTML, audio &amp; nested folders up to 2GB per file
+            If Wi-Fi drops mid-upload, re-selecting the same file resumes automatically!
           </div>
 
           <div className="flex flex-wrap items-center justify-center gap-2.5">
@@ -181,7 +273,9 @@ export default function UploadModal({ open, onClose, folderId }) {
         {queue.length > 0 && (
           <div className="mt-4 flex-1 overflow-y-auto space-y-2.5 pr-1">
             <div className="flex items-center justify-between text-xs font-semibold text-slate-600 dark:text-slate-300">
-              <span>Queue ({queue.length} {queue.length === 1 ? 'file' : 'files'})</span>
+              <span>
+                Queue ({queue.length} {queue.length === 1 ? 'file' : 'files'})
+              </span>
               <div className="flex items-center gap-3">
                 {activeCount > 0 && (
                   <button onClick={cancelAll} className="text-rose-500 hover:underline">

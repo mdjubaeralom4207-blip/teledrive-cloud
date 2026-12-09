@@ -3,30 +3,41 @@ import { X, FolderInput, Folder } from 'lucide-react';
 import { apiFetch } from '../../api/client';
 import { useToast } from '../../context/ToastContext';
 
-export default function MoveModal({ file, onClose, onMoved }) {
+export default function MoveModal({ file, bulkFileIds, onClose, onMoved }) {
+  const isBulk = Array.isArray(bulkFileIds) && bulkFileIds.length > 0;
+  const open = Boolean(file || isBulk);
+
   const { showToast } = useToast();
   const [folders, setFolders] = useState([]);
   const [selected, setSelected] = useState(file?.folder_id || '');
   const [moving, setMoving] = useState(false);
 
   useEffect(() => {
-    if (!file) return;
-    setSelected(file.folder_id || '');
+    if (!open) return;
+    setSelected(file?.folder_id || '');
     apiFetch('/folders?section=drive')
       .then((res) => setFolders(res.folders || []))
       .catch(() => {});
-  }, [file]);
+  }, [open, file?.folder_id]);
 
-  if (!file) return null;
+  if (!open) return null;
 
   const handleMove = async () => {
     setMoving(true);
     try {
-      await apiFetch(`/files/${file.id}`, {
-        method: 'PATCH',
-        body: { folder_id: selected || null },
-      });
-      showToast('File moved successfully', 'success');
+      if (isBulk) {
+        await apiFetch('/files/bulk', {
+          method: 'POST',
+          body: { fileIds: bulkFileIds, action: 'move', folderId: selected || null },
+        });
+        showToast(`${bulkFileIds.length} file(s) moved`, 'success');
+      } else {
+        await apiFetch(`/files/${file.id}`, {
+          method: 'PATCH',
+          body: { folder_id: selected || null },
+        });
+        showToast('File moved successfully', 'success');
+      }
       onMoved?.();
       onClose();
     } catch (err) {
@@ -42,7 +53,9 @@ export default function MoveModal({ file, onClose, onMoved }) {
         <div className="flex items-center justify-between mb-4">
           <div className="flex items-center gap-2">
             <FolderInput className="w-4 h-4 text-blue-600" />
-            <h3 className="text-sm font-bold text-slate-900 dark:text-white">Move to Folder</h3>
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+              {isBulk ? `Move ${bulkFileIds.length} Files` : 'Move to Folder'}
+            </h3>
           </div>
           <button onClick={onClose} className="text-slate-400 hover:text-slate-600 dark:hover:text-white">
             <X className="w-4 h-4" />

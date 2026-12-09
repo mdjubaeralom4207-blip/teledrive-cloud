@@ -1,0 +1,19 @@
+{
+  "name": "TeleDrive Cloud",
+  "short_name": "TeleDrive",
+  "description": "Unlimited cloud storage, 2GB uploads, and 4K streaming powered by Telegram MTProto.",
+  "start_url": "/drive",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#060b19",
+  "theme_color": "#2563eb",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

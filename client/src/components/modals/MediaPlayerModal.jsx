@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   X,
   Share2,
@@ -9,29 +9,153 @@ import {
   ExternalLink,
   RotateCw,
   AlertTriangle,
+  PictureInPicture2,
+  Captions,
+  RotateCcw,
+  RotateCw as ForwardIcon,
 } from 'lucide-react';
-import { formatBytes, getFileKind } from '../../utils/format';
+import { formatBytes, formatDuration, getFileKind } from '../../utils/format';
 
-export default function MediaPlayerModal({ file, onClose, onShare, onToggleStar }) {
+function convertSrtToVtt(srtText) {
+  const normalized = String(srtText || '')
+    .replace(/\r+/g, '')
+    .replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
+  return `WEBVTT\n\n${normalized}`;
+}
+
+function getSavedPosition(fileId) {
+  try {
+    const map = JSON.parse(localStorage.getItem('td_playback_pos') || '{}');
+    return Number(map[fileId] || 0);
+  } catch {
+    return 0;
+  }
+}
+
+function savePosition(fileId, seconds, duration) {
+  try {
+    const map = JSON.parse(localStorage.getItem('td_playback_pos') || '{}');
+    if (duration > 0 && seconds / duration > 0.95) {
+      delete map[fileId];
+    } else if (seconds > 5) {
+      map[fileId] = Math.floor(seconds);
+    }
+    localStorage.setItem('td_playback_pos', JSON.stringify(map));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export default function MediaPlayerModal({
+  file,
+  onClose,
+  onShare,
+  onToggleStar,
+  streamUrlOverride,
+  downloadUrlOverride,
+}) {
   const [buffering, setBuffering] = useState(true);
   const [loadError, setLoadError] = useState(false);
   const [retryKey, setRetryKey] = useState(0);
+
+  // Video Pro controls state
+  const videoRef = useRef(null);
+  const subInputRef = useRef(null);
+  const [playbackRate, setPlaybackRate] = useState(1);
+  const [subtitleUrl, setSubtitleUrl] = useState(null);
+  const [subtitleLabel, setSubtitleLabel] = useState('');
+  const [resumedFrom, setResumedFrom] = useState(0);
+  const didResumeRef = useRef(false);
+  const lastSaveRef = useRef(0);
 
   useEffect(() => {
     setBuffering(true);
     setLoadError(false);
     setRetryKey(0);
+    setPlaybackRate(1);
+    setResumedFrom(0);
+    didResumeRef.current = false;
+    lastSaveRef.current = 0;
+    return () => {
+      if (subtitleUrl) URL.revokeObjectURL(subtitleUrl);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [file?.id]);
+
+  // Keyboard shortcuts for video player
+  useEffect(() => {
+    if (!file) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        onClose?.();
+        return;
+      }
+      const v = videoRef.current;
+      if (!v || ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
+
+      if (e.key === ' ' || e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        if (v.paused) v.play().catch(() => {});
+        else v.pause();
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        v.currentTime = Math.max(0, v.currentTime - 10);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        v.currentTime = Math.min(v.duration || v.currentTime + 10, v.currentTime + 10);
+      } else if (e.key.toLowerCase() === 'm') {
+        v.muted = !v.muted;
+      } else if (e.key.toLowerCase() === 'f') {
+        if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+        else v.requestFullscreen?.().catch(() => {});
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [file, onClose]);
 
   if (!file) return null;
 
   const kind = getFileKind(file.mime_type);
   const isPdf = file.mime_type === 'application/pdf' || /\.pdf$/i.test(file.name);
   const isHtml = file.mime_type === 'text/html' || /\.(html|htm)$/i.test(file.name);
-  const isText = !isHtml && (file.mime_type?.startsWith('text/') || /\.(txt|md|json|csv|log)$/i.test(file.name));
+  const isText =
+    !isHtml && (file.mime_type?.startsWith('text/') || /\.(txt|md|json|csv|log)$/i.test(file.name));
 
-  const streamUrl = `/api/stream/${file.id}${retryKey ? `?r=${retryKey}` : ''}`;
-  const downloadUrl = `/api/download/${file.id}`;
+  const baseStream = streamUrlOverride || `/api/stream/${file.id}`;
+  const streamUrl = retryKey
+    ? `${baseStream}${baseStream.includes('?') ? '&' : '?'}r=${retryKey}`
+    : baseStream;
+  const downloadUrl = downloadUrlOverride || `/api/download/${file.id}`;
+
+  const handleSpeedChange = (rate) => {
+    setPlaybackRate(rate);
+    if (videoRef.current) videoRef.current.playbackRate = rate;
+  };
+
+  const handleTogglePiP = async () => {
+    try {
+      if (document.pictureInPictureElement) {
+        await document.exitPictureInPicture();
+      } else if (videoRef.current?.requestPictureInPicture) {
+        await videoRef.current.requestPictureInPicture();
+      }
+    } catch {
+      // ignore PiP error
+    }
+  };
+
+  const handleSubtitleFile = async (e) => {
+    const subFile = e.target.files?.[0];
+    e.target.value = '';
+    if (!subFile) return;
+    const raw = await subFile.text();
+    const vtt = /\.srt$/i.test(subFile.name) ? convertSrtToVtt(raw) : raw;
+    if (subtitleUrl) URL.revokeObjectURL(subtitleUrl);
+    const blobUrl = URL.createObjectURL(new Blob([vtt], { type: 'text/vtt' }));
+    setSubtitleUrl(blobUrl);
+    setSubtitleLabel(subFile.name);
+  };
 
   const renderErrorFallback = (msg) => (
     <div className="max-w-md w-full p-6 rounded-2xl bg-slate-900 border border-slate-800 text-center space-y-4">
@@ -75,20 +199,24 @@ export default function MediaPlayerModal({ file, onClose, onShare, onToggleStar 
         </div>
 
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-          <button
-            onClick={() => onToggleStar?.(file)}
-            className="p-2 rounded-lg text-slate-300 hover:text-amber-400 hover:bg-slate-800 transition"
-            title="Star"
-          >
-            <Star className={`w-4 h-4 ${file.is_starred ? 'fill-amber-400 text-amber-400' : ''}`} />
-          </button>
-          <button
-            onClick={() => onShare?.(file)}
-            className="p-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 transition"
-            title="Share"
-          >
-            <Share2 className="w-4 h-4" />
-          </button>
+          {onToggleStar && (
+            <button
+              onClick={() => onToggleStar?.(file)}
+              className="p-2 rounded-lg text-slate-300 hover:text-amber-400 hover:bg-slate-800 transition"
+              title="Star"
+            >
+              <Star className={`w-4 h-4 ${file.is_starred ? 'fill-amber-400 text-amber-400' : ''}`} />
+            </button>
+          )}
+          {onShare && (
+            <button
+              onClick={() => onShare?.(file)}
+              className="p-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 transition"
+              title="Share"
+            >
+              <Share2 className="w-4 h-4" />
+            </button>
+          )}
           <a
             href={downloadUrl}
             className="p-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 transition"
@@ -111,31 +239,148 @@ export default function MediaPlayerModal({ file, onClose, onShare, onToggleStar 
         {loadError ? (
           renderErrorFallback('Unable to load preview')
         ) : kind === 'video' ? (
-          <div className="relative w-full max-w-5xl flex items-center justify-center">
-            {buffering && (
-              <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/60 z-10 pointer-events-none gap-2.5 rounded-xl">
-                <Loader2 className="w-8 h-8 animate-spin text-blue-500" />
-                <span className="text-xs font-medium text-slate-200">
-                  Buffering Partial Stream (206)...
-                </span>
+          <div className="w-full max-w-5xl flex flex-col gap-2.5">
+            <div className="relative w-full flex items-center justify-center bg-black rounded-xl overflow-hidden">
+              {buffering && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/60 z-10 pointer-events-none gap-2.5">
+                  <Loader2 className="w-8 h-8 animate-spin text-blue-500" />
+                  <span className="text-xs font-medium text-slate-200">
+                    Buffering Partial Stream (206)...
+                  </span>
+                </div>
+              )}
+
+              {resumedFrom > 5 && (
+                <div className="absolute top-3 left-3 z-20 px-3 py-1.5 rounded-full bg-slate-900/90 border border-slate-700 text-[11px] text-slate-200 flex items-center gap-2">
+                  <span>Resumed from {formatDuration(resumedFrom)}</span>
+                  <button
+                    onClick={() => {
+                      if (videoRef.current) videoRef.current.currentTime = 0;
+                      setResumedFrom(0);
+                    }}
+                    className="text-blue-400 font-semibold hover:underline"
+                  >
+                    Start Over
+                  </button>
+                </div>
+              )}
+
+              <video
+                ref={videoRef}
+                key={retryKey}
+                controls
+                autoPlay
+                playsInline
+                crossOrigin="anonymous"
+                src={streamUrl}
+                onLoadedMetadata={(e) => {
+                  const v = e.currentTarget;
+                  v.playbackRate = playbackRate;
+                  if (!didResumeRef.current) {
+                    didResumeRef.current = true;
+                    const saved = getSavedPosition(file.id);
+                    if (saved > 5 && v.duration && saved < v.duration - 5) {
+                      v.currentTime = saved;
+                      setResumedFrom(saved);
+                    }
+                  }
+                }}
+                onTimeUpdate={(e) => {
+                  const v = e.currentTarget;
+                  const now = Date.now();
+                  if (now - lastSaveRef.current > 4000) {
+                    lastSaveRef.current = now;
+                    savePosition(file.id, v.currentTime, v.duration || 0);
+                  }
+                }}
+                onLoadStart={() => setBuffering(true)}
+                onWaiting={() => setBuffering(true)}
+                onCanPlay={() => setBuffering(false)}
+                onPlaying={() => setBuffering(false)}
+                onError={() => {
+                  setBuffering(false);
+                  setLoadError(true);
+                }}
+                className="w-full max-h-[75vh] bg-black"
+              >
+                {subtitleUrl && (
+                  <track
+                    default
+                    kind="subtitles"
+                    src={subtitleUrl}
+                    srcLang="en"
+                    label={subtitleLabel || 'Subtitles'}
+                  />
+                )}
+              </video>
+            </div>
+
+            {/* Pro Movie Controls Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-900/90 border border-slate-800 text-xs">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <button
+                  onClick={() => {
+                    if (videoRef.current)
+                      videoRef.current.currentTime = Math.max(0, videoRef.current.currentTime - 10);
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold inline-flex items-center gap-1"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  -10s
+                </button>
+                <button
+                  onClick={() => {
+                    if (videoRef.current) videoRef.current.currentTime += 10;
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold inline-flex items-center gap-1"
+                >
+                  +10s
+                  <ForwardIcon className="w-3.5 h-3.5" />
+                </button>
+
+                <div className="flex items-center gap-1 ml-1">
+                  {[0.5, 1, 1.25, 1.5, 2].map((rate) => (
+                    <button
+                      key={rate}
+                      onClick={() => handleSpeedChange(rate)}
+                      className={`px-2 py-1 rounded-md font-semibold transition ${
+                        playbackRate === rate
+                          ? 'bg-blue-600 text-white'
+                          : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                      }`}
+                    >
+                      {rate}x
+                    </button>
+                  ))}
+                </div>
               </div>
-            )}
-            <video
-              key={retryKey}
-              controls
-              autoPlay
-              playsInline
-              src={streamUrl}
-              onLoadStart={() => setBuffering(true)}
-              onWaiting={() => setBuffering(true)}
-              onCanPlay={() => setBuffering(false)}
-              onPlaying={() => setBuffering(false)}
-              onError={() => {
-                setBuffering(false);
-                setLoadError(true);
-              }}
-              className="w-full max-h-[82vh] rounded-xl bg-black shadow-2xl"
-            />
+
+              <div className="flex items-center gap-2">
+                <input
+                  ref={subInputRef}
+                  type="file"
+                  accept=".srt,.vtt"
+                  hidden
+                  onChange={handleSubtitleFile}
+                />
+                <button
+                  onClick={() => subInputRef.current?.click()}
+                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold inline-flex items-center gap-1.5"
+                >
+                  <Captions className="w-3.5 h-3.5 text-blue-400" />
+                  {subtitleLabel ? 'Subtitle Loaded' : 'Load .SRT / .VTT'}
+                </button>
+                {typeof document !== 'undefined' && document.pictureInPictureEnabled && (
+                  <button
+                    onClick={handleTogglePiP}
+                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <PictureInPicture2 className="w-3.5 h-3.5 text-cyan-400" />
+                    PiP
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
         ) : kind === 'audio' ? (
           <div className="w-full max-w-md p-6 rounded-2xl bg-slate-900 border border-slate-800 text-center space-y-4">
@@ -172,7 +417,6 @@ export default function MediaPlayerModal({ file, onClose, onShare, onToggleStar 
           </div>
         ) : isPdf || isHtml || isText ? (
           <div className="w-full max-w-5xl flex flex-col h-[84vh] gap-2.5">
-            {/* Helpful action bar especially for mobile browsers where inline PDF iframes are restricted */}
             <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs">
               <span className="text-slate-300">
                 {isPdf

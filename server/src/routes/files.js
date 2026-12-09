@@ -9,7 +9,7 @@ const {
   getUploadStatus,
   cancelUpload,
 } = require('../telegram/upload');
-const { importTelegramLink } = require('../telegram/importer');
+const { importTelegramLink, syncStorageChannel } = require('../telegram/importer');
 const { getClientForUser, resolveEntityWithFallback } = require('../telegram/manager');
 
 const router = express.Router();
@@ -129,7 +129,7 @@ router.get('/', async (req, res) => {
 // Chunked Upload Endpoints
 router.post('/upload/init', async (req, res) => {
   try {
-    const { folderId, name, size, mimeType, totalChunks, chunkSize } = req.body;
+    const { folderId, name, size, mimeType, totalChunks, chunkSize, fingerprint, thumbnail, duration } = req.body;
     if (!name) return res.status(400).json({ error: 'File name is required' });
     const result = await initUpload({
       userId: req.user.id,
@@ -139,6 +139,9 @@ router.post('/upload/init', async (req, res) => {
       mimeType,
       totalChunks: Number(totalChunks || 1),
       chunkSize: Number(chunkSize || 0),
+      fingerprint,
+      thumbnail,
+      duration,
     });
     res.json(result);
   } catch (err) {
@@ -194,6 +197,161 @@ router.post('/import-link', async (req, res) => {
   } catch (err) {
     console.error('[Import] Error:', err.message);
     res.status(400).json({ error: err.message || 'Failed to import Telegram link' });
+  }
+});
+
+// Sync files directly from user's Telegram Storage Channel (e.g. TeleDrive Vault / Saved Messages)
+router.post('/sync-channel', async (req, res) => {
+  try {
+    const { folderId, limit } = req.body || {};
+    const result = await syncStorageChannel({
+      userId: req.user.id,
+      folderId: folderId || null,
+      limit: Number(limit || 50),
+    });
+    res.json(result);
+  } catch (err) {
+    console.error('[SyncChannel] Error:', err.message);
+    res.status(400).json({ error: err.message || 'Failed to sync Telegram channel' });
+  }
+});
+
+// Duplicate Check before Upload
+router.post('/check-duplicates', async (req, res) => {
+  try {
+    const folderId = req.body?.folderId ? String(req.body.folderId) : null;
+    const names = Array.isArray(req.body?.names) ? req.body.names.map((n) => String(n).toLowerCase()) : [];
+    if (names.length === 0) return res.json({ duplicates: [] });
+
+    const db = getDb();
+    const resRows = await db.execute({
+      sql: folderId
+        ? 'SELECT name FROM files WHERE user_id = ? AND is_trashed = 0 AND folder_id = ?'
+        : 'SELECT name FROM files WHERE user_id = ? AND is_trashed = 0 AND folder_id IS NULL',
+      args: folderId ? [req.user.id, folderId] : [req.user.id],
+    });
+    const existingSet = new Set(resRows.rows.map((r) => String(r.name).toLowerCase()));
+    const duplicates = [];
+    for (const raw of req.body.names) {
+      if (existingSet.has(String(raw).toLowerCase())) {
+        duplicates.push(raw);
+      }
+    }
+    res.json({ duplicates });
+  } catch (err) {
+    console.error('[CheckDuplicates] Error:', err);
+    res.status(500).json({ error: 'Duplicate check failed' });
+  }
+});
+
+// Bulk File Actions
+router.post('/bulk', async (req, res) => {
+  try {
+    const fileIds = Array.isArray(req.body?.fileIds) ? req.body.fileIds.map(String) : [];
+    const action = String(req.body?.action || '');
+    const folderId = req.body?.folderId ? String(req.body.folderId) : null;
+
+    if (fileIds.length === 0) return res.status(400).json({ error: 'No files selected' });
+
+    const db = getDb();
+    const placeholders = fileIds.map(() => '?').join(',');
+    const ownedRes = await db.execute({
+      sql: `SELECT * FROM files WHERE user_id = ? AND id IN (${placeholders})`,
+      args: [req.user.id, ...fileIds],
+    });
+    const owned = ownedRes.rows;
+    if (owned.length === 0) return res.status(404).json({ error: 'No matching files found' });
+
+    const now = new Date().toISOString();
+
+    if (action === 'trash') {
+      for (const f of owned) {
+        await db.execute({
+          sql: 'UPDATE files SET is_trashed = 1, trashed_at = ? WHERE id = ?',
+          args: [now, f.id],
+        });
+      }
+    } else if (action === 'restore') {
+      for (const f of owned) {
+        await db.execute({
+          sql: 'UPDATE files SET is_trashed = 0, trashed_at = NULL WHERE id = ?',
+          args: [f.id],
+        });
+      }
+    } else if (action === 'star' || action === 'unstar') {
+      const val = action === 'star' ? 1 : 0;
+      for (const f of owned) {
+        await db.execute({
+          sql: 'UPDATE files SET is_starred = ? WHERE id = ?',
+          args: [val, f.id],
+        });
+      }
+    } else if (action === 'move') {
+      for (const f of owned) {
+        await db.execute({
+          sql: 'UPDATE files SET folder_id = ? WHERE id = ?',
+          args: [folderId, f.id],
+        });
+      }
+    } else if (action === 'delete') {
+      const client = await getClientForUser(req.user.id).catch(() => null);
+      for (const f of owned) {
+        if (f.storage_type === 'local' && f.local_path) {
+          await fs.promises.unlink(f.local_path).catch(() => {});
+        } else if (f.storage_type === 'telegram' && f.tg_message_id && client) {
+          try {
+            const targetEntity = await resolveEntityWithFallback(client, f.tg_chat_id || 'me');
+            await client.deleteMessages(targetEntity, [Number(f.tg_message_id)], { revoke: true });
+          } catch {}
+        }
+        await db.execute({ sql: 'DELETE FROM file_shares WHERE file_id = ?', args: [f.id] });
+        await db.execute({ sql: 'DELETE FROM access_requests WHERE file_id = ?', args: [f.id] });
+        await db.execute({ sql: 'DELETE FROM files WHERE id = ?', args: [f.id] });
+      }
+    } else {
+      return res.status(400).json({ error: 'Unsupported bulk action' });
+    }
+
+    res.json({ ok: true, affected: owned.length });
+  } catch (err) {
+    console.error('[Bulk] Error:', err);
+    res.status(500).json({ error: 'Bulk action failed' });
+  }
+});
+
+// Empty Trash (permanently deletes all trashed files & folders)
+router.delete('/trash/empty', async (req, res) => {
+  try {
+    const db = getDb();
+    const trashedFiles = await db.execute({
+      sql: 'SELECT * FROM files WHERE user_id = ? AND is_trashed = 1',
+      args: [req.user.id],
+    });
+
+    const client = await getClientForUser(req.user.id).catch(() => null);
+    for (const f of trashedFiles.rows) {
+      if (f.storage_type === 'local' && f.local_path) {
+        await fs.promises.unlink(f.local_path).catch(() => {});
+      } else if (f.storage_type === 'telegram' && f.tg_message_id && client) {
+        try {
+          const targetEntity = await resolveEntityWithFallback(client, f.tg_chat_id || 'me');
+          await client.deleteMessages(targetEntity, [Number(f.tg_message_id)], { revoke: true });
+        } catch {}
+      }
+      await db.execute({ sql: 'DELETE FROM file_shares WHERE file_id = ?', args: [f.id] });
+      await db.execute({ sql: 'DELETE FROM access_requests WHERE file_id = ?', args: [f.id] });
+      await db.execute({ sql: 'DELETE FROM files WHERE id = ?', args: [f.id] });
+    }
+
+    await db.execute({
+      sql: 'DELETE FROM folders WHERE user_id = ? AND is_trashed = 1',
+      args: [req.user.id],
+    });
+
+    res.json({ ok: true, deletedFiles: trashedFiles.rows.length });
+  } catch (err) {
+    console.error('[EmptyTrash] Error:', err);
+    res.status(500).json({ error: 'Failed to empty trash' });
   }
 });
 

@@ -104,10 +104,18 @@ async function initDb() {
     await db.execute(sql);
   }
 
-  // Idempotent column migrations for storage destination selection
+  // Idempotent column & index migrations
   const migrations = [
     "ALTER TABLE users ADD COLUMN tg_storage_chat_id TEXT DEFAULT 'me'",
     "ALTER TABLE users ADD COLUMN tg_storage_chat_title TEXT DEFAULT 'Saved Messages'",
+    'ALTER TABLE files ADD COLUMN thumbnail TEXT',
+    'ALTER TABLE files ADD COLUMN share_password_hash TEXT',
+    'ALTER TABLE files ADD COLUMN share_expires_at TEXT',
+    'ALTER TABLE folders ADD COLUMN share_token TEXT',
+    "ALTER TABLE folders ADD COLUMN share_access TEXT DEFAULT 'restricted'",
+    'ALTER TABLE folders ADD COLUMN share_password_hash TEXT',
+    'ALTER TABLE folders ADD COLUMN share_expires_at TEXT',
+    'CREATE INDEX IF NOT EXISTS idx_folders_share_token ON folders(share_token)',
   ];
   for (const m of migrations) {
     try {

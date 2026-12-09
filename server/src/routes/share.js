@@ -1,11 +1,39 @@
 const express = require('express');
+const jwt = require('jsonwebtoken');
 const { v4: uuidv4 } = require('uuid');
+const { JWT_SECRET } = require('../config');
 const { getDb } = require('../db');
+const { hashPassword, verifyPassword, generateToken } = require('../crypto');
 const { requireAuth, optionalAuth } = require('../middleware/auth');
 
 const router = express.Router();
 
-// Public/Shared link resolution (must be placed BEFORE /:fileId)
+function signShareUnlockToken(scope, targetId) {
+  return jwt.sign({ type: 'share_unlock', scope, targetId }, JWT_SECRET, { expiresIn: '6h' });
+}
+
+function verifyShareUnlockToken(token, expectedScope, expectedTargetId) {
+  if (!token) return false;
+  try {
+    const payload = jwt.verify(String(token), JWT_SECRET);
+    return (
+      payload?.type === 'share_unlock' &&
+      payload?.scope === expectedScope &&
+      payload?.targetId === expectedTargetId
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isExpired(isoDate) {
+  if (!isoDate) return false;
+  return new Date(isoDate).getTime() < Date.now();
+}
+
+// ==========================================
+// PUBLIC FILE SHARING ROUTES (Before /:fileId)
+// ==========================================
 router.get('/public/:shareToken', optionalAuth, async (req, res) => {
   try {
     const db = getDb();
@@ -29,18 +57,45 @@ router.get('/public/:shareToken', optionalAuth, async (req, res) => {
       isInvited = Boolean(invite.rows[0]);
     }
 
+    if (!isOwner && isExpired(file.share_expires_at)) {
+      return res.status(410).json({ expired: true, error: 'This share link has expired' });
+    }
+
     if (file.share_access === 'public' || isOwner || isInvited) {
+      if (file.share_access === 'public' && file.share_password_hash && !isOwner && !isInvited) {
+        const unlockToken = req.query.unlock ? String(req.query.unlock) : '';
+        if (!verifyShareUnlockToken(unlockToken, 'file', file.id)) {
+          return res.json({
+            restricted: false,
+            passwordRequired: true,
+            fileName: file.name,
+            ownerName: file.owner_name,
+          });
+        }
+      }
+
+      const grantedToken =
+        file.share_password_hash && (isOwner || isInvited)
+          ? signShareUnlockToken('file', file.id)
+          : req.query.unlock
+          ? String(req.query.unlock)
+          : null;
+
       return res.json({
         restricted: false,
+        passwordRequired: false,
+        unlockToken: grantedToken,
         file: {
           id: file.id,
           name: file.name,
           mime_type: file.mime_type,
           size: file.size,
           duration: file.duration,
+          thumbnail: file.thumbnail,
           storage_type: file.storage_type,
           share_token: file.share_token,
           share_access: file.share_access,
+          share_expires_at: file.share_expires_at,
           owner_name: file.owner_name,
           created_at: file.created_at,
         },
@@ -56,6 +111,31 @@ router.get('/public/:shareToken', optionalAuth, async (req, res) => {
   } catch (err) {
     console.error('[Share] Public fetch error:', err);
     res.status(500).json({ error: 'Failed to load shared file' });
+  }
+});
+
+router.post('/public/:shareToken/unlock', async (req, res) => {
+  try {
+    const db = getDb();
+    const resFile = await db.execute({
+      sql: 'SELECT id, share_password_hash, share_expires_at, share_access FROM files WHERE share_token = ? AND is_trashed = 0',
+      args: [req.params.shareToken],
+    });
+    const file = resFile.rows[0];
+    if (!file) return res.status(404).json({ error: 'Shared file not found' });
+    if (isExpired(file.share_expires_at)) {
+      return res.status(410).json({ error: 'This share link has expired' });
+    }
+    if (!file.share_password_hash) {
+      return res.json({ ok: true, unlockToken: signShareUnlockToken('file', file.id) });
+    }
+
+    const valid = await verifyPassword(String(req.body.password || ''), file.share_password_hash);
+    if (!valid) return res.status(401).json({ error: 'Incorrect password' });
+
+    res.json({ ok: true, unlockToken: signShareUnlockToken('file', file.id) });
+  } catch {
+    res.status(500).json({ error: 'Failed to unlock shared file' });
   }
 });
 
@@ -97,9 +177,198 @@ router.post('/public/:shareToken/request', optionalAuth, async (req, res) => {
   }
 });
 
-// Owner Sharing Management Routes
+// ==========================================
+// PUBLIC FOLDER SHARING ROUTES
+// ==========================================
+router.get('/public-folder/:shareToken', optionalAuth, async (req, res) => {
+  try {
+    const db = getDb();
+    const resFolder = await db.execute({
+      sql: `SELECT fo.*, u.full_name AS owner_name
+            FROM folders fo
+            JOIN users u ON u.id = fo.user_id
+            WHERE fo.share_token = ? AND fo.is_trashed = 0`,
+      args: [req.params.shareToken],
+    });
+    const folder = resFolder.rows[0];
+    if (!folder) return res.status(404).json({ error: 'Shared folder not found' });
+
+    const isOwner = req.user && req.user.id === folder.user_id;
+    if (!isOwner && isExpired(folder.share_expires_at)) {
+      return res.status(410).json({ expired: true, error: 'This folder share link has expired' });
+    }
+
+    if (folder.share_access !== 'public' && !isOwner) {
+      return res.json({
+        restricted: true,
+        folderName: folder.name,
+        ownerName: folder.owner_name,
+      });
+    }
+
+    if (folder.share_password_hash && !isOwner) {
+      const unlockToken = req.query.unlock ? String(req.query.unlock) : '';
+      if (!verifyShareUnlockToken(unlockToken, 'folder', folder.id)) {
+        return res.json({
+          restricted: false,
+          passwordRequired: true,
+          folderName: folder.name,
+          ownerName: folder.owner_name,
+        });
+      }
+    }
+
+    const filesRes = await db.execute({
+      sql: 'SELECT id, name, mime_type, size, duration, thumbnail, created_at FROM files WHERE folder_id = ? AND is_trashed = 0 ORDER BY created_at DESC',
+      args: [folder.id],
+    });
+
+    const folderAccessToken = signShareUnlockToken('folder', folder.id);
+    res.json({
+      restricted: false,
+      passwordRequired: false,
+      folderAccessToken,
+      folder: {
+        id: folder.id,
+        name: folder.name,
+        color: folder.color,
+        owner_name: folder.owner_name,
+        share_expires_at: folder.share_expires_at,
+        created_at: folder.created_at,
+      },
+      files: filesRes.rows,
+    });
+  } catch (err) {
+    console.error('[Share] Public folder fetch error:', err);
+    res.status(500).json({ error: 'Failed to load shared folder' });
+  }
+});
+
+router.post('/public-folder/:shareToken/unlock', async (req, res) => {
+  try {
+    const db = getDb();
+    const resFolder = await db.execute({
+      sql: 'SELECT id, share_password_hash, share_expires_at FROM folders WHERE share_token = ? AND is_trashed = 0',
+      args: [req.params.shareToken],
+    });
+    const folder = resFolder.rows[0];
+    if (!folder) return res.status(404).json({ error: 'Shared folder not found' });
+    if (isExpired(folder.share_expires_at)) {
+      return res.status(410).json({ error: 'This folder share link has expired' });
+    }
+    if (!folder.share_password_hash) {
+      return res.json({ ok: true, unlockToken: signShareUnlockToken('folder', folder.id) });
+    }
+
+    const valid = await verifyPassword(String(req.body.password || ''), folder.share_password_hash);
+    if (!valid) return res.status(401).json({ error: 'Incorrect password' });
+
+    res.json({ ok: true, unlockToken: signShareUnlockToken('folder', folder.id) });
+  } catch {
+    res.status(500).json({ error: 'Failed to unlock folder' });
+  }
+});
+
+// ==========================================
+// OWNER SHARING MANAGEMENT ROUTES (Auth Required)
+// ==========================================
 router.use(requireAuth);
 
+// Folder Share Settings (MUST come before /:fileId)
+router.get('/folder/:folderId', async (req, res) => {
+  try {
+    const db = getDb();
+    const resFolder = await db.execute({
+      sql: 'SELECT * FROM folders WHERE id = ? AND user_id = ?',
+      args: [req.params.folderId, req.user.id],
+    });
+    let folder = resFolder.rows[0];
+    if (!folder) return res.status(404).json({ error: 'Folder not found' });
+
+    if (!folder.share_token) {
+      const token = generateToken(12);
+      await db.execute({
+        sql: 'UPDATE folders SET share_token = ? WHERE id = ?',
+        args: [token, folder.id],
+      });
+      folder = { ...folder, share_token: token };
+    }
+
+    res.json({
+      folder: {
+        id: folder.id,
+        name: folder.name,
+        share_token: folder.share_token,
+        share_access: folder.share_access || 'restricted',
+        has_password: Boolean(folder.share_password_hash),
+        share_expires_at: folder.share_expires_at || null,
+      },
+      owner: {
+        fullName: req.user.full_name,
+        email: req.user.email,
+      },
+    });
+  } catch (err) {
+    console.error('[Share] Folder settings error:', err);
+    res.status(500).json({ error: 'Failed to load folder sharing settings' });
+  }
+});
+
+router.patch('/folder/:folderId/access', async (req, res) => {
+  try {
+    const db = getDb();
+    const resFolder = await db.execute({
+      sql: 'SELECT id FROM folders WHERE id = ? AND user_id = ?',
+      args: [req.params.folderId, req.user.id],
+    });
+    if (!resFolder.rows[0]) return res.status(404).json({ error: 'Folder not found' });
+
+    const updates = [];
+    const args = [];
+
+    if (req.body.shareAccess !== undefined) {
+      updates.push('share_access = ?');
+      args.push(req.body.shareAccess === 'public' ? 'public' : 'restricted');
+    }
+    if (req.body.clearPassword) {
+      updates.push('share_password_hash = NULL');
+    } else if (typeof req.body.password === 'string' && req.body.password.trim()) {
+      updates.push('share_password_hash = ?');
+      args.push(await hashPassword(req.body.password.trim()));
+    }
+    if (req.body.expiresInHours !== undefined) {
+      const hrs = Number(req.body.expiresInHours);
+      if (!hrs || hrs <= 0) {
+        updates.push('share_expires_at = NULL');
+      } else {
+        updates.push('share_expires_at = ?');
+        args.push(new Date(Date.now() + hrs * 3600 * 1000).toISOString());
+      }
+    }
+
+    if (updates.length > 0) {
+      args.push(req.params.folderId, req.user.id);
+      await db.execute({
+        sql: `UPDATE folders SET ${updates.join(', ')} WHERE id = ? AND user_id = ?`,
+        args,
+      });
+    }
+
+    const updated = await db.execute({ sql: 'SELECT * FROM folders WHERE id = ?', args: [req.params.folderId] });
+    const f = updated.rows[0];
+    res.json({
+      ok: true,
+      share_access: f.share_access,
+      has_password: Boolean(f.share_password_hash),
+      share_expires_at: f.share_expires_at || null,
+    });
+  } catch (err) {
+    console.error('[Share] Folder access update error:', err);
+    res.status(500).json({ error: 'Failed to update folder share settings' });
+  }
+});
+
+// File Share Settings
 router.get('/:fileId', async (req, res) => {
   try {
     const db = getDb();
@@ -125,6 +394,8 @@ router.get('/:fileId', async (req, res) => {
         name: file.name,
         share_token: file.share_token,
         share_access: file.share_access,
+        has_password: Boolean(file.share_password_hash),
+        share_expires_at: file.share_expires_at || null,
       },
       owner: {
         fullName: req.user.full_name,
@@ -141,14 +412,54 @@ router.get('/:fileId', async (req, res) => {
 
 router.patch('/:fileId/access', async (req, res) => {
   try {
-    const shareAccess = req.body.shareAccess === 'public' ? 'public' : 'restricted';
     const db = getDb();
-    await db.execute({
-      sql: 'UPDATE files SET share_access = ? WHERE id = ? AND user_id = ?',
-      args: [shareAccess, req.params.fileId, req.user.id],
+    const fileRes = await db.execute({
+      sql: 'SELECT id FROM files WHERE id = ? AND user_id = ?',
+      args: [req.params.fileId, req.user.id],
     });
-    res.json({ ok: true, share_access: shareAccess });
-  } catch {
+    if (!fileRes.rows[0]) return res.status(404).json({ error: 'File not found' });
+
+    const updates = [];
+    const args = [];
+
+    if (req.body.shareAccess !== undefined) {
+      updates.push('share_access = ?');
+      args.push(req.body.shareAccess === 'public' ? 'public' : 'restricted');
+    }
+    if (req.body.clearPassword) {
+      updates.push('share_password_hash = NULL');
+    } else if (typeof req.body.password === 'string' && req.body.password.trim()) {
+      updates.push('share_password_hash = ?');
+      args.push(await hashPassword(req.body.password.trim()));
+    }
+    if (req.body.expiresInHours !== undefined) {
+      const hrs = Number(req.body.expiresInHours);
+      if (!hrs || hrs <= 0) {
+        updates.push('share_expires_at = NULL');
+      } else {
+        updates.push('share_expires_at = ?');
+        args.push(new Date(Date.now() + hrs * 3600 * 1000).toISOString());
+      }
+    }
+
+    if (updates.length > 0) {
+      args.push(req.params.fileId, req.user.id);
+      await db.execute({
+        sql: `UPDATE files SET ${updates.join(', ')} WHERE id = ? AND user_id = ?`,
+        args,
+      });
+    }
+
+    const updated = await db.execute({ sql: 'SELECT * FROM files WHERE id = ?', args: [req.params.fileId] });
+    const f = updated.rows[0];
+    res.json({
+      ok: true,
+      share_access: f.share_access,
+      has_password: Boolean(f.share_password_hash),
+      share_expires_at: f.share_expires_at || null,
+    });
+  } catch (err) {
+    console.error('[Share] File access update error:', err);
     res.status(500).json({ error: 'Failed to update link access' });
   }
 });
@@ -256,3 +567,4 @@ router.patch('/:fileId/requests/:reqId', async (req, res) => {
 });
 
 module.exports = router;
+module.exports.verifyShareUnlockToken = verifyShareUnlockToken;

@@ -92,6 +92,7 @@ export default function App() {
                 <Route path="/" element={<LandingPage />} />
                 <Route path="/auth" element={<AuthPage />} />
                 <Route path="/s/:shareToken" element={<ShareViewPage />} />
+                <Route path="/sf/:shareToken" element={<ShareViewPage isFolder />} />
                 <Route
                   path="/drive"
                   element={
