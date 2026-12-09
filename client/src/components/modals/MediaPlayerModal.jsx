@@ -16,6 +16,7 @@ import {
   Settings,
 } from 'lucide-react';
 import { formatBytes, formatDuration, getFileKind } from '../../utils/format';
+import { isNativeApp, nativeStartDownload } from '../../utils/nativeBridge';
 
 function convertSrtToVtt(srtText) {
   const normalized = String(srtText || '')
@@ -68,9 +69,13 @@ export default function MediaPlayerModal({
   const [resumedFrom, setResumedFrom] = useState(0);
   const [streamChunkMb, setStreamChunkMb] = useState(() => {
     try {
-      return localStorage.getItem('td_stream_chunk_mb') || '4';
+      const saved = localStorage.getItem('td_stream_chunk_mb');
+      if (saved === '4' || saved === '12' || saved === '32') return saved;
+      if (saved === '1') return '4';
+      if (saved === '8') return '32';
+      return '12';
     } catch {
-      return '4';
+      return '12';
     }
   });
   const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
@@ -143,7 +148,18 @@ export default function MediaPlayerModal({
   const streamUrl = streamParams.length
     ? `${baseStream}${baseStream.includes('?') ? '&' : '?'}${streamParams.join('&')}`
     : baseStream;
-  const downloadUrl = downloadUrlOverride || `/api/download/${file.id}`;
+  const downloadUrl = downloadUrlOverride || `/api/download/${file.id}/${encodeURIComponent(file.name)}`;
+
+  const handleDownloadClick = (e) => {
+    if (isNativeApp()) {
+      e.preventDefault();
+      nativeStartDownload({
+        url: downloadUrl,
+        fileName: file.name,
+        mimeType: file.mime_type || 'application/octet-stream',
+      });
+    }
+  };
 
   const handleSelectStreamMode = (nextMb) => {
     const v = videoRef.current;
@@ -214,6 +230,8 @@ export default function MediaPlayerModal({
         </button>
         <a
           href={downloadUrl}
+          download={file.name}
+          onClick={handleDownloadClick}
           className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold inline-flex items-center gap-1.5"
         >
           <Download className="w-3.5 h-3.5" />
@@ -260,6 +278,8 @@ export default function MediaPlayerModal({
           )}
           <a
             href={downloadUrl}
+            download={file.name}
+            onClick={handleDownloadClick}
             className="p-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 transition"
             title="Download"
           >
@@ -424,23 +444,23 @@ export default function MediaPlayerModal({
                   >
                     <Settings className="w-3.5 h-3.5 text-emerald-400" />
                     <span>
-                      {streamChunkMb === '1'
+                      {streamChunkMb === '4'
                         ? 'Data Saver'
-                        : streamChunkMb === '8'
+                        : streamChunkMb === '32'
                         ? 'Fast 4K'
                         : 'Auto Buffer'}
                     </span>
                   </button>
                   {qualityMenuOpen && (
-                    <div className="absolute right-0 bottom-11 z-30 w-64 rounded-xl bg-slate-900 border border-slate-700 shadow-2xl p-2 space-y-1">
+                    <div className="fixed left-3 right-3 bottom-20 sm:absolute sm:left-0 sm:right-auto sm:bottom-11 sm:w-64 z-40 rounded-xl bg-slate-900 border border-slate-700 shadow-2xl p-2 space-y-1">
                       <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400 flex items-center justify-between">
                         <span>Stream Mode</span>
                         {nativeResLabel && <span className="text-emerald-400">{nativeResLabel} Source</span>}
                       </div>
                       {[
-                        { id: '4', title: 'Auto (Balanced 4 MB)', desc: 'Best for smooth Wi-Fi & 4G playback' },
-                        { id: '1', title: 'Data Saver (1 MB Low Buffer)', desc: 'Fastest start on slow mobile data' },
-                        { id: '8', title: 'Fast 4K Direct (8 MB)', desc: 'Pre-buffers large windows for 1080p/4K' },
+                        { id: '12', title: 'Auto (12 MB Balanced)', desc: 'Best for smooth Wi-Fi & 4G playback' },
+                        { id: '4', title: 'Data Saver (4 MB Low Buffer)', desc: 'Fastest start on slow mobile data' },
+                        { id: '32', title: 'Fast 4K Direct (32 MB)', desc: 'Pre-buffers large windows for 1080p/4K' },
                       ].map((opt) => (
                         <button
                           key={opt.id}

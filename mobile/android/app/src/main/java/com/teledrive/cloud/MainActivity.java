@@ -1,7 +1,6 @@
 package com.teledrive.cloud;
 
 import android.Manifest;
-import android.app.DownloadManager;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -11,7 +10,6 @@ import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.Environment;
 import android.text.TextUtils;
 import android.webkit.CookieManager;
 import android.webkit.URLUtil;
@@ -26,10 +24,13 @@ import com.getcapacitor.BridgeActivity;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.net.URLDecoder;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class MainActivity extends BridgeActivity {
     private static final String BASE_URL = "https://teledrive-cloud.onrender.com";
@@ -77,8 +78,12 @@ public class MainActivity extends BridgeActivity {
             try {
                 String command = intent.getStringExtra("command");
                 if (command == null || command.isEmpty()) return;
+                String jobId = intent.getStringExtra("jobId");
                 JSONObject payload = new JSONObject();
                 payload.put("command", command);
+                if (jobId != null && !jobId.isEmpty()) {
+                    payload.put("jobId", jobId);
+                }
                 final String js = "window.dispatchEvent(new CustomEvent('teledrive-native-upload-control', { detail: " + payload.toString() + " }))";
                 bridge.getWebView().post(() -> bridge.getWebView().evaluateJavascript(js, null));
             } catch (Exception ignored) {
@@ -166,31 +171,59 @@ public class MainActivity extends BridgeActivity {
         super.onDestroy();
     }
 
+    private String extractFileName(String url, String contentDisposition, String mimeType) {
+        if (contentDisposition != null && !contentDisposition.isEmpty()) {
+            try {
+                Matcher utf8Matcher = Pattern.compile("filename\\*=UTF-8''([^;\\r\\n]+)", Pattern.CASE_INSENSITIVE)
+                        .matcher(contentDisposition);
+                if (utf8Matcher.find()) {
+                    String decoded = URLDecoder.decode(utf8Matcher.group(1).trim(), "UTF-8");
+                    if (!decoded.isEmpty()) return decoded;
+                }
+                Matcher plainMatcher = Pattern.compile("filename=\"?([^\";\\r\\n]+)\"?", Pattern.CASE_INSENSITIVE)
+                        .matcher(contentDisposition);
+                if (plainMatcher.find()) {
+                    String candidate = plainMatcher.group(1).trim();
+                    if (!candidate.isEmpty()) return candidate;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        try {
+            Uri parsed = Uri.parse(url);
+            String lastSeg = parsed.getLastPathSegment();
+            if (lastSeg != null && lastSeg.contains(".")
+                    && !lastSeg.matches("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}.*")) {
+                String decoded = URLDecoder.decode(lastSeg, "UTF-8");
+                if (!decoded.isEmpty()) return decoded;
+            }
+        } catch (Exception ignored) {
+        }
+        return URLUtil.guessFileName(url, contentDisposition, mimeType);
+    }
+
     private void setupNativeDownloadListener() {
         if (bridge == null || bridge.getWebView() == null) return;
         bridge.getWebView().setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) -> {
             try {
-                DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
                 String cookies = CookieManager.getInstance().getCookie(url);
-                if (cookies != null && !cookies.isEmpty()) {
-                    request.addRequestHeader("Cookie", cookies);
+                if (cookies == null || cookies.isEmpty()) {
+                    cookies = CookieManager.getInstance().getCookie(BASE_URL);
                 }
-                if (userAgent != null && !userAgent.isEmpty()) {
-                    request.addRequestHeader("User-Agent", userAgent);
-                }
+                String fileName = extractFileName(url, contentDisposition, mimeType);
 
-                String fileName = URLUtil.guessFileName(url, contentDisposition, mimeType);
-                request.setMimeType(mimeType);
-                request.setTitle(fileName);
-                request.setDescription("Downloading from TeleDrive Cloud...");
-                request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-                request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
-
-                DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
-                if (dm != null) {
-                    dm.enqueue(request);
-                    Toast.makeText(this, "Downloading " + fileName + "...", Toast.LENGTH_SHORT).show();
+                Intent svc = new Intent(this, DownloadForegroundService.class);
+                svc.setAction(DownloadForegroundService.ACTION_START_DOWNLOAD);
+                svc.putExtra("url", url);
+                svc.putExtra("fileName", fileName);
+                svc.putExtra("mimeType", mimeType != null && !mimeType.isEmpty() ? mimeType : "application/octet-stream");
+                svc.putExtra("cookies", cookies != null ? cookies : "");
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(svc);
+                } else {
+                    startService(svc);
                 }
+                Toast.makeText(this, "Downloading " + fileName + "...", Toast.LENGTH_SHORT).show();
             } catch (Exception e) {
                 Toast.makeText(this, "Download failed: " + e.getMessage(), Toast.LENGTH_SHORT).show();
             }

@@ -52,9 +52,45 @@ public class TeleDriveNativePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void getAppVersion(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("versionCode", 2);
+        ret.put("versionName", "2.0");
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void startDownload(PluginCall call) {
+        String rawUrl = call.getString("url", "");
+        String fileName = call.getString("fileName", "download.bin");
+        String mimeType = call.getString("mimeType", "application/octet-stream");
+        if (rawUrl == null || rawUrl.isEmpty()) {
+            call.reject("Download URL is required");
+            return;
+        }
+        String resolvedUrl = rawUrl.startsWith("http://") || rawUrl.startsWith("https://")
+                ? rawUrl
+                : BASE_URL + (rawUrl.startsWith("/") ? rawUrl : "/" + rawUrl);
+        String cookies = CookieManager.getInstance().getCookie(BASE_URL);
+
+        Intent svc = new Intent(getContext(), DownloadForegroundService.class);
+        svc.setAction(DownloadForegroundService.ACTION_START_DOWNLOAD);
+        svc.putExtra("url", resolvedUrl);
+        svc.putExtra("fileName", fileName);
+        svc.putExtra("mimeType", mimeType);
+        svc.putExtra("cookies", cookies != null ? cookies : "");
+        startServiceCompat(svc);
+
+        JSObject ret = new JSObject();
+        ret.put("started", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
     public void startForegroundNotice(PluginCall call) {
         Intent i = new Intent(getContext(), UploadForegroundService.class);
         i.setAction(UploadForegroundService.ACTION_WEB_START);
+        i.putExtra("jobId", call.getString("jobId", "web_default"));
         i.putExtra("title", call.getString("title", "Uploading to TeleDrive Cloud"));
         i.putExtra("text", call.getString("text", "Preparing upload..."));
         i.putExtra("progress", call.getInt("progress", 0));
@@ -66,6 +102,7 @@ public class TeleDriveNativePlugin extends Plugin {
     public void updateForegroundNotice(PluginCall call) {
         Intent i = new Intent(getContext(), UploadForegroundService.class);
         i.setAction(UploadForegroundService.ACTION_WEB_UPDATE);
+        i.putExtra("jobId", call.getString("jobId", "web_default"));
         i.putExtra("title", call.getString("title", "Uploading to TeleDrive Cloud"));
         i.putExtra("text", call.getString("text", ""));
         i.putExtra("progress", call.getInt("progress", 0));
@@ -129,6 +166,7 @@ public class TeleDriveNativePlugin extends Plugin {
     public void finishForegroundNotice(PluginCall call) {
         Intent i = new Intent(getContext(), UploadForegroundService.class);
         i.setAction(UploadForegroundService.ACTION_WEB_FINISH);
+        i.putExtra("jobId", call.getString("jobId", ""));
         i.putExtra("title", call.getString("title", ""));
         i.putExtra("text", call.getString("text", ""));
         getContext().startService(i);

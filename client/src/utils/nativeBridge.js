@@ -23,33 +23,60 @@ export async function nativeRequestNotifPermission() {
   }
 }
 
-export async function nativeStartNotice({ title, text, progress = 0 }) {
+export async function nativeStartNotice({ jobId = 'web_default', title, text, progress = 0 }) {
   const plugin = getPlugin();
   if (!plugin) return;
   try {
-    await plugin.startForegroundNotice({ title, text, progress });
+    await plugin.startForegroundNotice({ jobId, title, text, progress });
   } catch {
     // ignore
   }
 }
 
-export async function nativeUpdateNotice({ title, text, progress = 0, indeterminate = false, isPaused = false }) {
+export async function nativeUpdateNotice({ jobId = 'web_default', title, text, progress = 0, indeterminate = false, isPaused = false }) {
   const plugin = getPlugin();
   if (!plugin) return;
   try {
-    await plugin.updateForegroundNotice({ title, text, progress, indeterminate, isPaused });
+    await plugin.updateForegroundNotice({ jobId, title, text, progress, indeterminate, isPaused });
   } catch {
     // ignore
   }
 }
 
-export async function nativeFinishNotice({ title, text }) {
+export async function nativeFinishNotice({ jobId = '', title, text }) {
   const plugin = getPlugin();
   if (!plugin) return;
   try {
-    await plugin.finishForegroundNotice({ title, text });
+    await plugin.finishForegroundNotice({ jobId, title, text });
   } catch {
     // ignore
+  }
+}
+
+export async function nativeStartDownload({ url, fileName, mimeType = 'application/octet-stream' }) {
+  const plugin = getPlugin();
+  if (!plugin || typeof plugin.startDownload !== 'function') return false;
+  try {
+    await plugin.startDownload({ url, fileName, mimeType });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function nativeGetAppVersion() {
+  const plugin = getPlugin();
+  if (!plugin || typeof plugin.getAppVersion !== 'function') {
+    return { versionCode: 1, versionName: '1.0' };
+  }
+  try {
+    const res = await plugin.getAppVersion();
+    return {
+      versionCode: Number(res?.versionCode || 1),
+      versionName: String(res?.versionName || '1.0'),
+    };
+  } catch {
+    return { versionCode: 1, versionName: '1.0' };
   }
 }
 

@@ -49,6 +49,7 @@ import { apiFetch } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useUpload } from '../context/UploadContext';
+import { isNativeApp, nativeStartDownload, nativeGetAppVersion } from '../utils/nativeBridge';
 import {
   formatBytes,
   formatDateShort,
@@ -83,11 +84,14 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
   const searchInputRef = useRef(null);
   const longPressTimerRef = useRef(null);
   const workspaceCacheRef = useRef(new Map());
+  const loadSeqRef = useRef(0);
+  const abortControllerRef = useRef(null);
   const backHandlerRef = useRef(() => 'ROOT');
 
+  const section = searchParams.get('section') || 'drive';
+  const currentFolderId = searchParams.get('folder') || null;
+
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [section, setSection] = useState(() => searchParams.get('section') || 'drive');
-  const [currentFolderId, setCurrentFolderId] = useState(() => searchParams.get('folder') || null);
   const [breadcrumbs, setBreadcrumbs] = useState([]);
   const [category, setCategory] = useState('all');
   const [search, setSearch] = useState('');
@@ -95,6 +99,7 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
   const [sort, setSort] = useState('date-desc');
   const [viewMode, setViewMode] = useState('grid');
   const [avatarMenuOpen, setAvatarMenuOpen] = useState(false);
+  const [outdatedApkBanner, setOutdatedApkBanner] = useState(false);
 
   const [folders, setFolders] = useState([]);
   const [files, setFiles] = useState([]);
@@ -118,8 +123,6 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
 
   const goToLocation = useCallback(
     (nextSection, nextFolderId = null) => {
-      setSection(nextSection);
-      setCurrentFolderId(nextFolderId);
       const nextParams = new URLSearchParams();
       if (nextSection && nextSection !== 'drive') nextParams.set('section', nextSection);
       if (nextSection === 'drive' && nextFolderId) nextParams.set('folder', nextFolderId);
@@ -129,11 +132,13 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
   );
 
   useEffect(() => {
-    const urlSection = searchParams.get('section') || 'drive';
-    const urlFolder = searchParams.get('folder') || null;
-    setSection(urlSection);
-    setCurrentFolderId(urlFolder);
-  }, [searchParams]);
+    if (!isNativeApp()) return;
+    nativeGetAppVersion().then(({ versionCode }) => {
+      if (versionCode < 2) {
+        setOutdatedApkBanner(true);
+      }
+    });
+  }, []);
 
   useEffect(() => {
     if (!search.trim()) {
@@ -219,6 +224,13 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
 
   const loadWorkspace = useCallback(
     async ({ force = false } = {}) => {
+      const reqSeq = ++loadSeqRef.current;
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
       const cacheKey = `${section}|${currentFolderId || ''}|${category}|${debouncedSearch}|${sort}`;
       const cached = workspaceCacheRef.current.get(cacheKey);
       if (cached && !force) {
@@ -236,19 +248,25 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
         if (currentFolderId && section === 'drive') params.set('folderId', currentFolderId);
         if (debouncedSearch) params.set('search', debouncedSearch);
 
-        const res = await apiFetch(`/files/workspace?${params.toString()}`);
-        workspaceCacheRef.current.set(cacheKey, res);
+        const res = await apiFetch(`/files/workspace?${params.toString()}`, {
+          signal: controller.signal,
+        });
+        if (reqSeq !== loadSeqRef.current) return;
 
+        workspaceCacheRef.current.set(cacheKey, res);
         setFolders(res.folders || []);
         setFiles(res.files || []);
         setBreadcrumbs(res.breadcrumbs || []);
         setStorageBytes(res.totalBytes || 0);
       } catch (err) {
-        if (!cached) {
+        if (err?.name === 'AbortError') return;
+        if (reqSeq === loadSeqRef.current && !cached) {
           showToast(err.message || 'Failed to load workspace', 'error');
         }
       } finally {
-        setLoading(false);
+        if (reqSeq === loadSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [section, currentFolderId, category, debouncedSearch, sort, showToast]
@@ -261,6 +279,9 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
 
   useEffect(() => {
     loadWorkspace();
+    return () => {
+      abortControllerRef.current?.abort();
+    };
   }, [loadWorkspace]);
 
   useEffect(() => {
@@ -742,6 +763,20 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
 
         {/* Main Workspace Content */}
         <main className="flex-1 p-4 sm:p-6 space-y-6">
+          {outdatedApkBanner && (
+            <div className="p-3.5 rounded-2xl bg-amber-500/15 border border-amber-500/40 flex items-start justify-between gap-3 text-xs text-amber-200">
+              <div>
+                <span className="font-bold text-amber-300">APK Update Required (v2.0):</span> Your phone is still running TeleDrive APK v1.0. Please install the latest APK v2.0 from GitHub Actions to enable Back-button handling, multi-file notifications, original download filenames, and single-upload Share fix.
+              </div>
+              <button
+                onClick={() => setOutdatedApkBanner(false)}
+                className="p-1 text-amber-300 hover:text-white shrink-0"
+                title="Dismiss"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
           {/* Folders Section */}
           {folders.length > 0 && (
             <section>
@@ -980,8 +1015,20 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
                                   Preview / Play
                                 </button>
                                 <a
-                                  href={`/api/download/${file.id}`}
-                                  onClick={() => setOpenMenuKey(null)}
+                                  href={`/api/download/${file.id}/${encodeURIComponent(file.name)}`}
+                                  download={file.name}
+                                  onClick={(e) => {
+                                    setOpenMenuKey(null);
+                                    if (isNativeApp()) {
+                                      e.preventDefault();
+                                      nativeStartDownload({
+                                        url: `/api/download/${file.id}/${encodeURIComponent(file.name)}`,
+                                        fileName: file.name,
+                                        mimeType: file.mime_type || 'application/octet-stream',
+                                      });
+                                      showToast(`Downloading ${file.name}...`, 'info');
+                                    }
+                                  }}
                                   className="w-full px-3.5 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5"
                                 >
                                   <Download className="w-3.5 h-3.5 text-slate-500" />
@@ -1185,6 +1232,39 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
             </>
           ) : (
             <>
+              <button
+                onClick={async () => {
+                  const selectedFiles = files.filter((f) => selectedIds.has(f.id));
+                  if (selectedFiles.length === 0) return;
+                  if (isNativeApp()) {
+                    for (const f of selectedFiles) {
+                      await nativeStartDownload({
+                        url: `/api/download/${f.id}/${encodeURIComponent(f.name)}`,
+                        fileName: f.name,
+                        mimeType: f.mime_type || 'application/octet-stream',
+                      });
+                    }
+                    showToast(`Downloading ${selectedFiles.length} file(s)...`, 'info');
+                  } else {
+                    selectedFiles.forEach((f, idx) => {
+                      setTimeout(() => {
+                        const a = document.createElement('a');
+                        a.href = `/api/download/${f.id}/${encodeURIComponent(f.name)}`;
+                        a.download = f.name;
+                        document.body.appendChild(a);
+                        a.click();
+                        a.remove();
+                      }, idx * 250);
+                    });
+                  }
+                  setSelectMode(false);
+                  setSelectedIds(new Set());
+                }}
+                className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 shrink-0 inline-flex items-center gap-1"
+              >
+                <Download className="w-3 h-3" />
+                Download
+              </button>
               <button
                 onClick={() => handleBulkAction('star')}
                 className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 shrink-0"

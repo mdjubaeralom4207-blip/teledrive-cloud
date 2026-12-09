@@ -124,7 +124,9 @@ export default function ShareViewPage({ isFolder = false }) {
 
   const unlockSuffix = unlockToken ? `&unlock=${encodeURIComponent(unlockToken)}` : '';
   const streamUrl = file ? `/api/stream/${file.id}?shareToken=${encodeURIComponent(shareToken)}${unlockSuffix}` : '';
-  const downloadUrl = file ? `/api/download/${file.id}?shareToken=${encodeURIComponent(shareToken)}${unlockSuffix}` : '';
+  const downloadUrl = file
+    ? `/api/download/${file.id}/${encodeURIComponent(file.name)}?shareToken=${encodeURIComponent(shareToken)}${unlockSuffix}`
+    : '';
   const kind = file ? getFileKind(file.mime_type) : 'other';
 
   return (
@@ -292,7 +294,7 @@ export default function ShareViewPage({ isFolder = false }) {
                         <div className="text-[11px] text-slate-400 mt-1 flex justify-between">
                           <span>{formatBytes(f.size)}</span>
                           <a
-                            href={`/api/download/${f.id}?folderToken=${encodeURIComponent(folderAccessToken)}`}
+                            href={`/api/download/${f.id}/${encodeURIComponent(f.name)}?folderToken=${encodeURIComponent(folderAccessToken)}`}
                             onClick={(e) => e.stopPropagation()}
                             className="text-blue-400 hover:underline"
                           >
@@ -376,7 +378,7 @@ export default function ShareViewPage({ isFolder = false }) {
         <MediaPlayerModal
           file={playerFile}
           streamUrlOverride={`/api/stream/${playerFile.id}?folderToken=${encodeURIComponent(folderAccessToken)}`}
-          downloadUrlOverride={`/api/download/${playerFile.id}?folderToken=${encodeURIComponent(folderAccessToken)}`}
+          downloadUrlOverride={`/api/download/${playerFile.id}/${encodeURIComponent(playerFile.name)}?folderToken=${encodeURIComponent(folderAccessToken)}`}
           onClose={() => setPlayerFile(null)}
         />
       )}

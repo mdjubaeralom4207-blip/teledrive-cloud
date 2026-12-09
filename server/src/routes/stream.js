@@ -57,7 +57,7 @@ router.get('/stream/:id', async (req, res) => {
   }
 });
 
-router.get('/download/:id', async (req, res) => {
+async function handleDownloadRequest(req, res) {
   try {
     const db = getDb();
     const result = await db.execute({ sql: 'SELECT * FROM files WHERE id = ?', args: [req.params.id] });
@@ -70,6 +70,9 @@ router.get('/download/:id', async (req, res) => {
     console.error('[Route Download] Error:', err);
     if (!res.headersSent) res.status(500).json({ error: 'Download failed' });
   }
-});
+}
+
+router.get('/download/:id', handleDownloadRequest);
+router.get('/download/:id/:fileName', handleDownloadRequest);
 
 module.exports = router;

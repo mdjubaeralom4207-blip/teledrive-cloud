@@ -59,7 +59,7 @@ export function UploadProvider({ children }) {
   const pendingTasksRef = useRef([]);
   const runningCountRef = useRef(0);
   const wakeLockRef = useRef(null);
-  const lastNativeNoticeRef = useRef(0);
+  const lastNativeNoticeMapRef = useRef(new Map());
 
   useEffect(() => {
     queueRef.current = queue;
@@ -138,8 +138,11 @@ export function UploadProvider({ children }) {
 
     const onNativeControl = (ev) => {
       const command = ev?.detail?.command;
+      const targetJobId = ev?.detail?.jobId || '';
       if (!command) return;
-      const webJobs = queueRef.current.filter((j) => j.source !== 'native');
+      const webJobs = queueRef.current.filter(
+        (j) => j.source !== 'native' && (!targetJobId || j.localId === targetJobId)
+      );
       if (command === 'pause') {
         webJobs.forEach((j) => {
           if (j.status === 'uploading') {
@@ -148,7 +151,9 @@ export function UploadProvider({ children }) {
         });
         setQueue((prev) =>
           prev.map((j) =>
-            j.source !== 'native' && j.status === 'uploading'
+            j.source !== 'native' &&
+            (!targetJobId || j.localId === targetJobId) &&
+            j.status === 'uploading'
               ? { ...j, status: 'paused', phase: 'Paused from Notification', speedBps: 0 }
               : j
           )
@@ -157,14 +162,18 @@ export function UploadProvider({ children }) {
         webJobs.forEach((j) => pausedRef.current.delete(j.localId));
         setQueue((prev) =>
           prev.map((j) =>
-            j.source !== 'native' && j.status === 'paused'
+            j.source !== 'native' &&
+            (!targetJobId || j.localId === targetJobId) &&
+            j.status === 'paused'
               ? { ...j, status: 'uploading', phase: 'Resuming...' }
               : j
           )
         );
       } else if (command === 'cancel') {
+        const matchedIds = new Set();
         webJobs.forEach((j) => {
           if (j.status === 'uploading' || j.status === 'paused') {
+            matchedIds.add(j.localId);
             cancelledRef.current.add(j.localId);
             pausedRef.current.delete(j.localId);
             if (j.uploadId) {
@@ -172,8 +181,13 @@ export function UploadProvider({ children }) {
             }
           }
         });
-        pendingTasksRef.current = [];
-        setQueue((prev) => prev.filter((j) => j.source === 'native' || j.status === 'done'));
+        if (targetJobId) {
+          pendingTasksRef.current = pendingTasksRef.current.filter((t) => t.localId !== targetJobId);
+          setQueue((prev) => prev.filter((j) => j.localId !== targetJobId));
+        } else {
+          pendingTasksRef.current = [];
+          setQueue((prev) => prev.filter((j) => j.source === 'native' || j.status === 'done'));
+        }
       }
     };
 
@@ -348,6 +362,7 @@ export function UploadProvider({ children }) {
           });
           if (isNativeApp()) {
             nativeStartNotice({
+              jobId: localId,
               title: `Resuming ${file.name}`,
               text: `Resumed from ${resumedPct}%`,
               progress: resumedPct,
@@ -358,6 +373,7 @@ export function UploadProvider({ children }) {
           sendSystemNotification('Uploading to TeleDrive Cloud', `Uploading ${file.name}...`, `upload-${localId}`);
           if (isNativeApp()) {
             nativeStartNotice({
+              jobId: localId,
               title: `Uploading ${file.name}`,
               text: 'Connecting to TeleDrive Cloud...',
               progress: 0,
@@ -392,12 +408,14 @@ export function UploadProvider({ children }) {
 
           if (isNativeApp() && !pausedRef.current.has(localId)) {
             const nowTs = Date.now();
-            if (nowTs - lastNativeNoticeRef.current > 700) {
-              lastNativeNoticeRef.current = nowTs;
+            const lastTs = lastNativeNoticeMapRef.current.get(localId) || 0;
+            if (nowTs - lastTs > 600) {
+              lastNativeNoticeMapRef.current.set(localId, nowTs);
               const mbDone = (totalUploaded / (1024 * 1024)).toFixed(1);
               const mbTotal = (file.size / (1024 * 1024)).toFixed(1);
               const mbSpeed = (speedBps / (1024 * 1024)).toFixed(1);
               nativeUpdateNotice({
+                jobId: localId,
                 title: `Uploading ${file.name}`,
                 text: `${pct}% • ${mbDone} / ${mbTotal} MB (${mbSpeed} MB/s)`,
                 progress: pct,
@@ -462,8 +480,10 @@ export function UploadProvider({ children }) {
           notifyComplete(compRes.file);
           showToast(`${file.name} uploaded to TeleDrive Cloud`, 'success');
           sendSystemNotification('Upload Complete ✓', `${file.name} is saved to TeleDrive Cloud.`, `upload-${localId}`);
-          if (isNativeApp() && pendingTasksRef.current.length === 0) {
+          if (isNativeApp()) {
+            lastNativeNoticeMapRef.current.delete(localId);
             nativeFinishNotice({
+              jobId: localId,
               title: 'Upload Complete ✓',
               text: `${file.name} saved to TeleDrive Cloud`,
             });
@@ -481,8 +501,10 @@ export function UploadProvider({ children }) {
             notifyComplete(st.file);
             showToast(`${file.name} uploaded to TeleDrive Cloud`, 'success');
             sendSystemNotification('Upload Complete ✓', `${file.name} is saved to TeleDrive Cloud.`, `upload-${localId}`);
-            if (isNativeApp() && pendingTasksRef.current.length === 0) {
+            if (isNativeApp()) {
+              lastNativeNoticeMapRef.current.delete(localId);
               nativeFinishNotice({
+                jobId: localId,
                 title: 'Upload Complete ✓',
                 text: `${file.name} saved to TeleDrive Cloud`,
               });
@@ -499,8 +521,10 @@ export function UploadProvider({ children }) {
           updateJob(localId, { status: 'error', phase: err.message || 'Upload failed', error: err.message });
           showToast(`Upload failed (${file.name}): ${err.message}`, 'error');
           sendSystemNotification('Upload Failed', `${file.name}: ${err.message}`, `upload-${localId}`);
-          if (isNativeApp() && pendingTasksRef.current.length === 0) {
+          if (isNativeApp()) {
+            lastNativeNoticeMapRef.current.delete(localId);
             nativeFinishNotice({
+              jobId: localId,
               title: 'Upload Failed',
               text: `${file.name}: ${err.message}`,
             });
@@ -629,6 +653,7 @@ export function UploadProvider({ children }) {
       updateJob(localId, { status: 'paused', phase: 'Paused', speedBps: 0 });
       if (isNativeApp()) {
         nativeUpdateNotice({
+          jobId: localId,
           title: `Uploading ${target.name}`,
           text: `${target.percent || 0}%`,
           progress: target.percent || 0,
@@ -653,6 +678,7 @@ export function UploadProvider({ children }) {
       updateJob(localId, { status: 'uploading', phase: 'Resuming upload...' });
       if (isNativeApp()) {
         nativeUpdateNotice({
+          jobId: localId,
           title: `Uploading ${target.name}`,
           text: `${target.percent || 0}%`,
           progress: target.percent || 0,
@@ -668,6 +694,7 @@ export function UploadProvider({ children }) {
     async (localId) => {
       cancelledRef.current.add(localId);
       pausedRef.current.delete(localId);
+      lastNativeNoticeMapRef.current.delete(localId);
       pendingTasksRef.current = pendingTasksRef.current.filter((t) => t.localId !== localId);
       const target = queueRef.current.find((j) => j.localId === localId);
       if (target?.source === 'native') {
@@ -677,6 +704,9 @@ export function UploadProvider({ children }) {
       }
       if (target?.uploadId) {
         await apiFetch(`/files/upload/${target.uploadId}`, { method: 'DELETE' }).catch(() => {});
+      }
+      if (isNativeApp()) {
+        nativeFinishNotice({ jobId: localId, title: '', text: '' });
       }
       setQueue((prev) => prev.filter((j) => j.localId !== localId));
     },
@@ -694,17 +724,18 @@ export function UploadProvider({ children }) {
       }
       cancelledRef.current.add(j.localId);
       pausedRef.current.delete(j.localId);
+      lastNativeNoticeMapRef.current.delete(j.localId);
       if (j.uploadId) {
         await apiFetch(`/files/upload/${j.uploadId}`, { method: 'DELETE' }).catch(() => {});
+      }
+      if (isNativeApp()) {
+        nativeFinishNotice({ jobId: j.localId, title: '', text: '' });
       }
     }
     if (hasNative && isNativeApp()) {
       await nativeCancelUpload('');
     }
     setQueue((prev) => prev.filter((j) => j.status === 'done'));
-    if (isNativeApp() && !hasNative) {
-      nativeFinishNotice({ title: '', text: '' });
-    }
   }, []);
 
   const clearCompleted = useCallback(() => {

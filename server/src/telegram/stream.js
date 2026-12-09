@@ -3,16 +3,47 @@ const bigInt = require('big-integer');
 const { Api, errors } = require('telegram');
 const { getClientForUser, resolveEntityWithFallback } = require('./manager');
 
-const DEFAULT_CHUNK_MB = 4;
+const DEFAULT_CHUNK_MB = 12;
 const PART_SIZE = 512 * 1024; // 512 KB aligned MTProto part size (divisible by 4096)
-const PREFETCH_CONCURRENCY = 2; // 2 concurrent 512 KB part fetches per stream
-const STREAM_META_TTL_MS = 60 * 1000;
+const PREFETCH_CONCURRENCY = 4; // 4 concurrent 512 KB part fetches per stream
+const STREAM_META_TTL_MS = 5 * 60 * 1000;
+const MAX_PHOTO_CACHE_BYTES = 20 * 1024 * 1024;
+const MAX_SINGLE_PHOTO_BYTES = 2 * 1024 * 1024;
 
 const streamMetaCache = new Map(); // fileId -> { msg, cachedAt }
+const photoCache = new Map(); // fileId -> { buf, contentType }
+let photoCacheBytes = 0;
+
+function getCachedPhoto(fileId) {
+  const key = String(fileId);
+  const entry = photoCache.get(key);
+  if (!entry) return null;
+  photoCache.delete(key);
+  photoCache.set(key, entry);
+  return entry;
+}
+
+function setCachedPhoto(fileId, buf, contentType) {
+  if (!fileId || !buf || buf.length === 0 || buf.length > MAX_SINGLE_PHOTO_BYTES) return;
+  const key = String(fileId);
+  const prev = photoCache.get(key);
+  if (prev) {
+    photoCacheBytes -= prev.buf.length;
+    photoCache.delete(key);
+  }
+  while (photoCacheBytes + buf.length > MAX_PHOTO_CACHE_BYTES && photoCache.size > 0) {
+    const oldestKey = photoCache.keys().next().value;
+    const oldest = photoCache.get(oldestKey);
+    photoCache.delete(oldestKey);
+    if (oldest) photoCacheBytes -= oldest.buf.length;
+  }
+  photoCache.set(key, { buf, contentType });
+  photoCacheBytes += buf.length;
+}
 
 function resolveStreamWindowBytes(req) {
   const raw = Number(req.query?.chunkMb);
-  const mb = Number.isFinite(raw) && raw > 0 ? Math.min(8, Math.max(1, Math.round(raw))) : DEFAULT_CHUNK_MB;
+  const mb = Number.isFinite(raw) && raw > 0 ? Math.min(32, Math.max(1, Math.round(raw))) : DEFAULT_CHUNK_MB;
   return mb * 1024 * 1024;
 }
 
@@ -93,15 +124,59 @@ function parseRangeHeader(rangeHeader, totalSize) {
 
 function buildContentDisposition(fileName, download) {
   const mode = download ? 'attachment' : 'inline';
-  const raw = String(fileName || 'file');
+  const raw = String(fileName || 'file').replace(/[\r\n]/g, ' ').trim() || 'file';
+  const hasNonAscii = /[^\x20-\x7E]/.test(raw);
   const asciiFallback = raw.replace(/[^\x20-\x7E]/g, '_').replace(/["\\]/g, '_');
+  if (!hasNonAscii) {
+    return `${mode}; filename="${asciiFallback}"`;
+  }
   const encoded = encodeURIComponent(raw);
   return `${mode}; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
+}
+
+function serveBufferWithRange(req, res, buf, { contentType, disposition, cacheControl }) {
+  const range = parseRangeHeader(req.headers.range, buf.length);
+  if (range?.invalid) {
+    return res.status(416).set('Content-Range', `bytes */${buf.length}`).end();
+  }
+  if (range) {
+    const slice = buf.subarray(range.start, range.end + 1);
+    res.writeHead(206, {
+      'Content-Range': `bytes ${range.start}-${range.end}/${buf.length}`,
+      'Accept-Ranges': 'bytes',
+      'Content-Length': slice.length,
+      'Content-Type': contentType,
+      'Content-Disposition': disposition,
+      'Cache-Control': cacheControl,
+    });
+    return res.end(slice);
+  }
+  res.writeHead(200, {
+    'Accept-Ranges': 'bytes',
+    'Content-Length': buf.length,
+    'Content-Type': contentType,
+    'Content-Disposition': disposition,
+    'Cache-Control': cacheControl,
+  });
+  return res.end(buf);
 }
 
 async function streamFileResponse(req, res, file, { download = false } = {}) {
   const mimeType = file.mime_type || 'application/octet-stream';
   const disposition = buildContentDisposition(file.name, download);
+  const isImage = mimeType.startsWith('image/');
+  const cacheControlHeader = isImage && !download ? 'private, max-age=86400' : 'private, max-age=3600';
+
+  if (isImage && !download) {
+    const cachedPhoto = getCachedPhoto(file.id);
+    if (cachedPhoto) {
+      return serveBufferWithRange(req, res, cachedPhoto.buf, {
+        contentType: cachedPhoto.contentType,
+        disposition,
+        cacheControl: cacheControlHeader,
+      });
+    }
+  }
 
   // Local file fallback
   if (file.storage_type === 'local') {
@@ -116,7 +191,7 @@ async function streamFileResponse(req, res, file, { download = false } = {}) {
       return res.status(416).set('Content-Range', `bytes */${size}`).end();
     }
 
-    if (range && !download) {
+    if (range) {
       const { start, end } = range;
       const chunkLen = end - start + 1;
       res.writeHead(206, {
@@ -176,31 +251,13 @@ async function streamFileResponse(req, res, file, { download = false } = {}) {
       if (photoBuf.length === 0) {
         return res.status(404).json({ error: 'Photo bytes unavailable on Telegram' });
       }
-      const range = parseRangeHeader(req.headers.range, photoBuf.length);
-      if (range?.invalid) {
-        return res.status(416).set('Content-Range', `bytes */${photoBuf.length}`).end();
-      }
-      if (range && !download) {
-        const slice = photoBuf.subarray(range.start, range.end + 1);
-        res.writeHead(206, {
-          'Content-Range': `bytes ${range.start}-${range.end}/${photoBuf.length}`,
-          'Accept-Ranges': 'bytes',
-          'Content-Length': slice.length,
-          'Content-Type': mimeType.startsWith('image/') ? mimeType : 'image/jpeg',
-          'Content-Disposition': disposition,
-          'Cache-Control': 'private, max-age=3600',
-        });
-        return res.end(slice);
-      }
-
-      res.writeHead(200, {
-        'Accept-Ranges': 'bytes',
-        'Content-Length': photoBuf.length,
-        'Content-Type': mimeType.startsWith('image/') ? mimeType : 'image/jpeg',
-        'Content-Disposition': disposition,
-        'Cache-Control': 'private, max-age=3600',
+      const photoType = mimeType.startsWith('image/') ? mimeType : 'image/jpeg';
+      setCachedPhoto(file.id, photoBuf, photoType);
+      return serveBufferWithRange(req, res, photoBuf, {
+        contentType: photoType,
+        disposition,
+        cacheControl: download ? 'private, max-age=3600' : 'private, max-age=86400',
       });
-      return res.end(photoBuf);
     } catch (err) {
       console.error('[Stream] Photo download failed:', err.message);
       return res.status(502).json({ error: 'Failed to load photo from Telegram' });
@@ -224,11 +281,17 @@ async function streamFileResponse(req, res, file, { download = false } = {}) {
   let end = actualTotalSize - 1;
   let statusCode = 200;
 
-  if (range && !download) {
+  if (range) {
     start = range.start;
-    end = range.hasExplicitEnd
-      ? Math.min(range.end, actualTotalSize - 1)
-      : Math.min(start + streamWindowBytes - 1, actualTotalSize - 1);
+    if (download) {
+      end = range.hasExplicitEnd
+        ? Math.min(range.end, actualTotalSize - 1)
+        : actualTotalSize - 1;
+    } else {
+      end = range.hasExplicitEnd
+        ? Math.min(range.end, actualTotalSize - 1)
+        : Math.min(start + streamWindowBytes - 1, actualTotalSize - 1);
+    }
     statusCode = 206;
   }
 
@@ -309,7 +372,7 @@ async function streamFileResponse(req, res, file, { download = false } = {}) {
     'Content-Length': contentLength,
     'Content-Type': mimeType,
     'Content-Disposition': disposition,
-    'Cache-Control': 'private, max-age=3600',
+    'Cache-Control': cacheControlHeader,
   };
   if (statusCode === 206) {
     headers['Content-Range'] = `bytes ${start}-${end}/${actualTotalSize}`;
@@ -319,6 +382,9 @@ async function streamFileResponse(req, res, file, { download = false } = {}) {
 
   let remaining = contentLength;
   let aborted = false;
+  const shouldCacheDocImage =
+    isImage && !download && statusCode === 200 && actualTotalSize > 0 && actualTotalSize <= MAX_SINGLE_PHOTO_BYTES;
+  const imageChunks = shouldCacheDocImage ? [] : null;
 
   req.on('close', () => {
     aborted = true;
@@ -339,6 +405,10 @@ async function streamFileResponse(req, res, file, { download = false } = {}) {
       buf = buf.subarray(0, remaining);
     }
     if (buf.length === 0) return;
+
+    if (imageChunks) {
+      imageChunks.push(Buffer.from(buf));
+    }
 
     const ok = res.write(buf);
     remaining -= buf.length;
@@ -383,11 +453,17 @@ async function streamFileResponse(req, res, file, { download = false } = {}) {
       }
     }
 
+    if (imageChunks && !aborted && remaining === 0) {
+      setCachedPhoto(file.id, Buffer.concat(imageChunks), mimeType);
+    }
     if (!res.writableEnded) {
       res.end();
     }
   } catch (err) {
     console.error('[Stream] Error mid-stream:', err.message);
+    if (imageChunks && !aborted && remaining === 0) {
+      setCachedPhoto(file.id, Buffer.concat(imageChunks), mimeType);
+    }
     if (!res.writableEnded) {
       res.end();
     }
