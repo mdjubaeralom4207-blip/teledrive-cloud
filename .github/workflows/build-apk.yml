@@ -12,6 +12,8 @@ on:
 jobs:
   build-apk:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -50,3 +52,17 @@ jobs:
           name: TeleDrive-Cloud-APK
           path: TeleDrive-Cloud.apk
           retention-days: 30
+
+      - name: Publish Latest APK to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER=$(grep -oE 'versionName\s+"[^"]+"' mobile/android/app/build.gradle | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          VER=${VER:-2.2}
+          NOTES="TeleDrive Cloud Android APK v${VER} — Unlimited cloud storage, native background folder upload, swipe media gallery, and direct 2GB chunked streaming."
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest TeleDrive-Cloud.apk --clobber
+            gh release edit latest --title "TeleDrive Cloud Android APK v${VER}" --notes "$NOTES" --latest
+          else
+            gh release create latest TeleDrive-Cloud.apk --title "TeleDrive Cloud Android APK v${VER}" --notes "$NOTES" --latest
+          fi

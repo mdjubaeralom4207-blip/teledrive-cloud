@@ -3,7 +3,14 @@ const path = require('path');
 const express = require('express');
 const cors = require('cors');
 const cookieParser = require('cookie-parser');
-const { PORT } = require('./config');
+const {
+  PORT,
+  APP_URL,
+  NODE_ENV,
+  APK_VERSION,
+  APK_RELEASES_URL,
+  APK_DOWNLOAD_URL,
+} = require('./config');
 const { initDb, getDb } = require('./db');
 
 const authRoutes = require('./routes/auth');
@@ -15,10 +22,42 @@ const accountRoutes = require('./routes/account');
 
 const app = express();
 
+const allowedOrigins = new Set([
+  'https://teledrive-cloud.onrender.com',
+  'https://localhost',
+  'http://localhost',
+  'capacitor://localhost',
+]);
+
+if (APP_URL) {
+  try {
+    allowedOrigins.add(new URL(APP_URL).origin);
+  } catch {
+    // ignore malformed APP_URL
+  }
+}
+
+if (NODE_ENV !== 'production') {
+  allowedOrigins.add('http://localhost:5173');
+  allowedOrigins.add('http://127.0.0.1:5173');
+  allowedOrigins.add(`http://localhost:${PORT}`);
+}
+
 app.set('trust proxy', 1);
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  next();
+});
 app.use(
   cors({
-    origin: (origin, cb) => cb(null, true),
+    origin: (origin, cb) => {
+      if (!origin) return cb(null, true);
+      if (allowedOrigins.has(origin)) return cb(null, true);
+      return cb(null, false);
+    },
     credentials: true,
   })
 );
@@ -33,6 +72,18 @@ app.get('/api/health', async (req, res) => {
   } catch (err) {
     res.status(500).json({ ok: false, db: 'error', error: err.message });
   }
+});
+
+app.get('/api/apk/info', (req, res) => {
+  res.json({
+    version: APK_VERSION,
+    downloadUrl: APK_DOWNLOAD_URL,
+    releasesUrl: APK_RELEASES_URL,
+  });
+});
+
+app.get('/api/apk/download', (req, res) => {
+  res.redirect(302, APK_DOWNLOAD_URL);
 });
 
 app.use('/api/auth', authRoutes);

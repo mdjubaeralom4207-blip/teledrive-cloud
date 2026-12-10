@@ -1,7 +1,9 @@
 const fs = require('fs');
+const path = require('path');
 const bigInt = require('big-integer');
 const { Api, errors } = require('telegram');
 const { getClientForUser, resolveEntityWithFallback } = require('./manager');
+const { ensureDemoFilesOnDisk } = require('../demoFiles');
 
 const DEFAULT_CHUNK_MB = 12;
 const PART_SIZE = 512 * 1024; // 512 KB aligned MTProto part size (divisible by 4096)
@@ -134,7 +136,28 @@ function buildContentDisposition(fileName, download) {
   return `${mode}; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
 }
 
-function serveBufferWithRange(req, res, buf, { contentType, disposition, cacheControl }) {
+function buildStreamSecurityHeaders(mimeType, fileName, download) {
+  const headers = {
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+  };
+  const m = String(mimeType || '').toLowerCase();
+  const n = String(fileName || '').toLowerCase();
+  const isActiveContent =
+    m.includes('html') ||
+    m.includes('svg') ||
+    m.includes('xml') ||
+    m.includes('javascript') ||
+    /\.(html?|svg|xhtml|xml|js|mjs)$/i.test(n);
+
+  if (!download && isActiveContent) {
+    headers['Content-Security-Policy'] =
+      "sandbox; default-src 'none'; img-src 'self' data: blob:; style-src 'unsafe-inline';";
+  }
+  return headers;
+}
+
+function serveBufferWithRange(req, res, buf, { contentType, disposition, cacheControl, securityHeaders }) {
   const range = parseRangeHeader(req.headers.range, buf.length);
   if (range?.invalid) {
     return res.status(416).set('Content-Range', `bytes */${buf.length}`).end();
@@ -148,6 +171,7 @@ function serveBufferWithRange(req, res, buf, { contentType, disposition, cacheCo
       'Content-Type': contentType,
       'Content-Disposition': disposition,
       'Cache-Control': cacheControl,
+      ...securityHeaders,
     });
     return res.end(slice);
   }
@@ -157,6 +181,7 @@ function serveBufferWithRange(req, res, buf, { contentType, disposition, cacheCo
     'Content-Type': contentType,
     'Content-Disposition': disposition,
     'Cache-Control': cacheControl,
+    ...securityHeaders,
   });
   return res.end(buf);
 }
@@ -164,6 +189,7 @@ function serveBufferWithRange(req, res, buf, { contentType, disposition, cacheCo
 async function streamFileResponse(req, res, file, { download = false } = {}) {
   const mimeType = file.mime_type || 'application/octet-stream';
   const disposition = buildContentDisposition(file.name, download);
+  const securityHeaders = buildStreamSecurityHeaders(mimeType, file.name, download);
   const isImage = mimeType.startsWith('image/');
   const cacheControlHeader = isImage && !download ? 'private, max-age=86400' : 'private, max-age=3600';
 
@@ -174,16 +200,33 @@ async function streamFileResponse(req, res, file, { download = false } = {}) {
         contentType: cachedPhoto.contentType,
         disposition,
         cacheControl: cacheControlHeader,
+        securityHeaders: buildStreamSecurityHeaders(cachedPhoto.contentType, file.name, download),
       });
     }
   }
 
   // Local file fallback
   if (file.storage_type === 'local') {
-    if (!file.local_path || !fs.existsSync(file.local_path)) {
+    let resolvedLocalPath = file.local_path;
+    if (!resolvedLocalPath || !fs.existsSync(resolvedLocalPath)) {
+      const base = resolvedLocalPath ? path.basename(resolvedLocalPath) : '';
+      if (
+        file.name === 'TeleDrive_Architecture_Preview.svg' ||
+        file.name === 'Getting_Started_Guide.txt' ||
+        base.startsWith('demo-architecture-') ||
+        base.startsWith('demo-welcome-')
+      ) {
+        const regenerated = ensureDemoFilesOnDisk(file.user_id);
+        resolvedLocalPath =
+          file.name === 'TeleDrive_Architecture_Preview.svg' || base.startsWith('demo-architecture-')
+            ? regenerated.sampleSvgPath
+            : regenerated.sampleTxtPath;
+      }
+    }
+    if (!resolvedLocalPath || !fs.existsSync(resolvedLocalPath)) {
       return res.status(404).json({ error: 'File data not found on server' });
     }
-    const stat = fs.statSync(file.local_path);
+    const stat = fs.statSync(resolvedLocalPath);
     const size = stat.size;
     const range = parseRangeHeader(req.headers.range, size);
 
@@ -200,8 +243,9 @@ async function streamFileResponse(req, res, file, { download = false } = {}) {
         'Content-Length': chunkLen,
         'Content-Type': mimeType,
         'Content-Disposition': disposition,
+        ...securityHeaders,
       });
-      const stream = fs.createReadStream(file.local_path, { start, end });
+      const stream = fs.createReadStream(resolvedLocalPath, { start, end });
       req.on('close', () => stream.destroy());
       stream.pipe(res);
       return;
@@ -212,8 +256,9 @@ async function streamFileResponse(req, res, file, { download = false } = {}) {
       'Content-Type': mimeType,
       'Accept-Ranges': 'bytes',
       'Content-Disposition': disposition,
+      ...securityHeaders,
     });
-    const stream = fs.createReadStream(file.local_path);
+    const stream = fs.createReadStream(resolvedLocalPath);
     req.on('close', () => stream.destroy());
     stream.pipe(res);
     return;
@@ -257,6 +302,7 @@ async function streamFileResponse(req, res, file, { download = false } = {}) {
         contentType: photoType,
         disposition,
         cacheControl: download ? 'private, max-age=3600' : 'private, max-age=86400',
+        securityHeaders: buildStreamSecurityHeaders(photoType, file.name, download),
       });
     } catch (err) {
       console.error('[Stream] Photo download failed:', err.message);
@@ -373,6 +419,7 @@ async function streamFileResponse(req, res, file, { download = false } = {}) {
     'Content-Type': mimeType,
     'Content-Disposition': disposition,
     'Cache-Control': cacheControlHeader,
+    ...securityHeaders,
   };
   if (statusCode === 206) {
     headers['Content-Range'] = `bytes ${start}-${end}/${actualTotalSize}`;

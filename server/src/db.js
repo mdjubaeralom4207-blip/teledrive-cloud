@@ -116,6 +116,9 @@ async function initDb() {
     'ALTER TABLE folders ADD COLUMN share_password_hash TEXT',
     'ALTER TABLE folders ADD COLUMN share_expires_at TEXT',
     'CREATE INDEX IF NOT EXISTS idx_folders_share_token ON folders(share_token)',
+    'ALTER TABLE users ADD COLUMN reset_token_hash TEXT',
+    'ALTER TABLE users ADD COLUMN reset_expires_at TEXT',
+    'CREATE INDEX IF NOT EXISTS idx_users_reset_token_hash ON users(reset_token_hash)',
   ];
   for (const m of migrations) {
     try {

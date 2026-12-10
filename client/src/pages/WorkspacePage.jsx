@@ -79,7 +79,7 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
   const [searchParams, setSearchParams] = useSearchParams();
   const { user, logout } = useAuth();
   const { showToast } = useToast();
-  const { activeCount, setIsModalOpen, isModalOpen, subscribeComplete } = useUpload();
+  const { activeCount, failedCount, setIsModalOpen, isModalOpen, subscribeComplete } = useUpload();
 
   const searchInputRef = useRef(null);
   const longPressTimerRef = useRef(null);
@@ -337,20 +337,26 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
     }
 
     try {
-      await apiFetch('/files/bulk', {
+      const res = await apiFetch('/files/bulk', {
         method: 'POST',
         body: { fileIds, action },
       });
-      showToast(
-        action === 'delete'
-          ? `Deleted ${fileIds.length} file(s)`
-          : action === 'restore'
-          ? `Restored ${fileIds.length} file(s)`
-          : action === 'trash'
-          ? `Moved ${fileIds.length} file(s) to Trash`
-          : `Updated ${fileIds.length} file(s)`,
-        'success'
-      );
+      if (action === 'delete' && res?.telegramWarning) {
+        showToast(res.telegramWarning, 'error', 6000);
+      } else {
+        showToast(
+          action === 'delete'
+            ? res?.telegramDeleted > 0
+              ? `Permanently deleted ${fileIds.length} file(s) from app & Telegram`
+              : `Deleted ${fileIds.length} file(s)`
+            : action === 'restore'
+            ? `Restored ${fileIds.length} file(s)`
+            : action === 'trash'
+            ? `Moved ${fileIds.length} file(s) to Trash`
+            : `Updated ${fileIds.length} file(s)`,
+          'success'
+        );
+      }
       setSelectedIds(new Set());
       setSelectMode(false);
       reloadFresh();
@@ -363,7 +369,16 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
     if (!window.confirm('Permanently delete all items in Trash? This cannot be undone.')) return;
     try {
       const res = await apiFetch('/files/trash/empty', { method: 'DELETE' });
-      showToast(`Trash emptied (${res.deletedFiles} files removed)`, 'info');
+      if (res?.telegramWarning) {
+        showToast(res.telegramWarning, 'error', 6000);
+      } else {
+        showToast(
+          res?.telegramDeleted > 0
+            ? `Trash emptied (${res.deletedFiles} files removed from app & Telegram)`
+            : `Trash emptied (${res.deletedFiles} files removed)`,
+          'info'
+        );
+      }
       setSelectedIds(new Set());
       setSelectMode(false);
       reloadFresh();
@@ -453,8 +468,17 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
     }
     try {
       const endpoint = kind === 'folder' ? `/folders/${item.id}` : `/files/${item.id}`;
-      await apiFetch(endpoint, { method: 'DELETE' });
-      showToast('Permanently deleted', 'info');
+      const res = await apiFetch(endpoint, { method: 'DELETE' });
+      if (res?.telegramWarning) {
+        showToast(res.telegramWarning, 'error', 6000);
+      } else {
+        showToast(
+          res?.telegramDeleted > 0
+            ? 'Permanently deleted from app & Telegram'
+            : 'Permanently deleted',
+          'info'
+        );
+      }
       reloadFresh();
     } catch (err) {
       showToast(err.message, 'error');
@@ -1305,6 +1329,15 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
         >
           <UploadCloud className="w-4 h-4" />
           Uploading {activeCount} {activeCount === 1 ? 'file' : 'files'}...
+        </button>
+      )}
+      {activeCount === 0 && failedCount > 0 && !isModalOpen && (
+        <button
+          onClick={() => setIsModalOpen(true)}
+          className="fixed bottom-20 lg:bottom-6 right-4 z-40 px-4 py-2.5 rounded-full bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold shadow-2xl flex items-center gap-2"
+        >
+          <RotateCcw className="w-4 h-4" />
+          {failedCount} {failedCount === 1 ? 'upload' : 'uploads'} failed • Tap to Retry
         </button>
       )}
 

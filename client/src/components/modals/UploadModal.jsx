@@ -12,6 +12,7 @@ import {
   Smartphone,
   Pause,
   Play,
+  RotateCw,
 } from 'lucide-react';
 import { apiFetch } from '../../api/client';
 import { useUpload } from '../../context/UploadContext';
@@ -82,12 +83,16 @@ export default function UploadModal({ open, onClose, folderId }) {
   const {
     queue,
     activeCount,
+    failedCount,
     notifPermission,
     requestNotificationPermission,
     startUploads,
     startFolderUpload,
     pauseJob,
     resumeJob,
+    retryJob,
+    retryAllFailed,
+    dismissJob,
     cancelJob,
     cancelAll,
     clearCompleted,
@@ -330,12 +335,22 @@ export default function UploadModal({ open, onClose, folderId }) {
                 Queue ({queue.length} {queue.length === 1 ? 'file' : 'files'})
               </span>
               <div className="flex items-center gap-3">
+                {failedCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={retryAllFailed}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 font-semibold transition"
+                  >
+                    <RotateCw className="w-3 h-3" />
+                    Retry All Failed ({failedCount})
+                  </button>
+                )}
                 {activeCount > 0 && (
                   <button onClick={cancelAll} className="text-rose-500 hover:underline">
                     Cancel All
                   </button>
                 )}
-                {queue.some((q) => q.status !== 'uploading' && q.status !== 'paused') && (
+                {queue.some((q) => q.status === 'done') && (
                   <button onClick={clearCompleted} className="text-slate-400 hover:text-slate-600">
                     Clear Done
                   </button>
@@ -369,9 +384,28 @@ export default function UploadModal({ open, onClose, folderId }) {
                         <CheckCircle2 className="w-3.5 h-3.5" /> Done
                       </span>
                     ) : job.status === 'error' ? (
-                      <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-rose-500">
-                        <AlertCircle className="w-3.5 h-3.5" /> Error
-                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-rose-500">
+                          <AlertCircle className="w-3.5 h-3.5" /> Error
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => retryJob(job.localId)}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-semibold transition"
+                          title="Retry upload"
+                        >
+                          <RotateCw className="w-3 h-3" />
+                          Retry
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => dismissJob(job.localId)}
+                          className="p-1 rounded-md text-slate-400 hover:text-rose-500"
+                          title="Remove from queue"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     ) : (
                       <>
                         <span

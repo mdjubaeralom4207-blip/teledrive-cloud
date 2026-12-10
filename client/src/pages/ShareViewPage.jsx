@@ -12,6 +12,7 @@ import {
   Folder,
   Play,
   Music,
+  ChevronRight,
 } from 'lucide-react';
 import TeleDriveLogo from '../components/TeleDriveLogo';
 import MediaPlayerModal from '../components/modals/MediaPlayerModal';
@@ -34,6 +35,9 @@ export default function ShareViewPage({ isFolder = false }) {
 
   const [file, setFile] = useState(null);
   const [folderData, setFolderData] = useState(null);
+  const [subFolderId, setSubFolderId] = useState('');
+  const [subfolders, setSubfolders] = useState([]);
+  const [breadcrumbs, setBreadcrumbs] = useState([]);
   const [folderFiles, setFolderFiles] = useState([]);
   const [folderAccessToken, setFolderAccessToken] = useState('');
   const [playerFile, setPlayerFile] = useState(null);
@@ -44,14 +48,21 @@ export default function ShareViewPage({ isFolder = false }) {
   const [reqSent, setReqSent] = useState(false);
   const [buffering, setBuffering] = useState(false);
 
-  const fetchShared = async (tokenToUse = unlockToken) => {
+  const fetchShared = async (tokenToUse = unlockToken, targetSubId = subFolderId) => {
     setLoading(true);
     setError('');
     setExpired(false);
     try {
-      const endpoint = isFolder
-        ? `/share/public-folder/${shareToken}${tokenToUse ? `?unlock=${encodeURIComponent(tokenToUse)}` : ''}`
-        : `/share/public/${shareToken}${tokenToUse ? `?unlock=${encodeURIComponent(tokenToUse)}` : ''}`;
+      let endpoint;
+      if (isFolder) {
+        const params = new URLSearchParams();
+        if (tokenToUse) params.set('unlock', tokenToUse);
+        if (targetSubId) params.set('subFolderId', targetSubId);
+        const qs = params.toString();
+        endpoint = `/share/public-folder/${shareToken}${qs ? `?${qs}` : ''}`;
+      } else {
+        endpoint = `/share/public/${shareToken}${tokenToUse ? `?unlock=${encodeURIComponent(tokenToUse)}` : ''}`;
+      }
 
       const res = await apiFetch(endpoint);
       if (res.restricted) {
@@ -66,6 +77,8 @@ export default function ShareViewPage({ isFolder = false }) {
         setRestricted(false);
         setPasswordRequired(false);
         setFolderData(res.folder);
+        setSubfolders(res.subfolders || []);
+        setBreadcrumbs(res.breadcrumbs || []);
         setFolderFiles(res.files || []);
         setFolderAccessToken(res.folderAccessToken || '');
       } else {
@@ -83,9 +96,18 @@ export default function ShareViewPage({ isFolder = false }) {
   };
 
   useEffect(() => {
-    fetchShared('');
+    setSubFolderId('');
+    setSubfolders([]);
+    setBreadcrumbs([]);
+    fetchShared('', '');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [shareToken, isFolder]);
+
+  const openSubFolder = (nextSubId) => {
+    const resolvedId = nextSubId && nextSubId !== folderData?.id ? String(nextSubId) : '';
+    setSubFolderId(resolvedId);
+    fetchShared(unlockToken, resolvedId);
+  };
 
   const handleUnlock = async (e) => {
     e.preventDefault();
@@ -255,7 +277,7 @@ export default function ShareViewPage({ isFolder = false }) {
                 <div>
                   <h1 className="text-lg font-bold text-white">{folderData.name}</h1>
                   <p className="text-xs text-slate-400">
-                    Shared folder by {folderData.owner_name} • {folderFiles.length} files
+                    Shared folder by {folderData.owner_name} • {subfolders.length} folder{subfolders.length === 1 ? '' : 's'} • {folderFiles.length} file{folderFiles.length === 1 ? '' : 's'}
                   </p>
                 </div>
               </div>
@@ -264,11 +286,61 @@ export default function ShareViewPage({ isFolder = false }) {
               </span>
             </div>
 
-            {folderFiles.length === 0 ? (
+            {breadcrumbs.length > 1 && (
+              <div className="flex items-center gap-1.5 text-xs font-semibold overflow-x-auto no-scrollbar px-1">
+                {breadcrumbs.map((bc, idx) => (
+                  <React.Fragment key={bc.id}>
+                    {idx > 0 && <ChevronRight className="w-3.5 h-3.5 text-slate-500 shrink-0" />}
+                    <button
+                      type="button"
+                      onClick={() => openSubFolder(idx === 0 ? '' : bc.id)}
+                      className={`truncate max-w-[180px] transition ${
+                        idx === breadcrumbs.length - 1
+                          ? 'text-white font-bold'
+                          : 'text-slate-400 hover:text-blue-400'
+                      }`}
+                    >
+                      {bc.name}
+                    </button>
+                  </React.Fragment>
+                ))}
+              </div>
+            )}
+
+            {subfolders.length > 0 && (
+              <section className="space-y-3">
+                <h2 className="text-[11px] font-bold tracking-wider uppercase text-slate-400">
+                  Folders ({subfolders.length})
+                </h2>
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
+                  {subfolders.map((sf) => (
+                    <button
+                      key={sf.id}
+                      type="button"
+                      onClick={() => openSubFolder(sf.id)}
+                      className="text-left p-3.5 rounded-2xl bg-[#0d152a] border border-slate-800 hover:border-blue-500 transition flex items-center gap-3"
+                    >
+                      <Folder
+                        className="w-7 h-7 fill-current shrink-0"
+                        style={{ color: sf.color || '#2563eb' }}
+                      />
+                      <div className="min-w-0">
+                        <div className="text-xs sm:text-sm font-semibold text-white truncate">
+                          {sf.name}
+                        </div>
+                        <div className="text-[11px] text-slate-400">Open folder</div>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {subfolders.length === 0 && folderFiles.length === 0 ? (
               <div className="p-12 rounded-2xl bg-[#0d152a] border border-slate-800 text-center text-sm text-slate-400">
                 This shared folder has no files yet.
               </div>
-            ) : (
+            ) : folderFiles.length > 0 ? (
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3 sm:gap-4">
                 {folderFiles.map((f) => {
                   const fKind = getFileKind(f.mime_type);
@@ -306,7 +378,7 @@ export default function ShareViewPage({ isFolder = false }) {
                   );
                 })}
               </div>
-            )}
+            ) : null}
           </div>
         ) : (
           <div className="max-w-4xl w-full rounded-2xl bg-[#0b1224] border border-slate-800 overflow-hidden shadow-2xl">

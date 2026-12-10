@@ -800,7 +800,7 @@ export default function MediaPlayerModal({
               key={`${file.id}-${retryKey}`}
               src={streamUrl}
               title={file.name}
-              sandbox={isHtml ? 'allow-same-origin' : undefined}
+              sandbox={isHtml ? '' : undefined}
               className="w-full flex-1 rounded-xl bg-white"
             />
           </div>

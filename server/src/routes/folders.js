@@ -2,6 +2,7 @@ const express = require('express');
 const { v4: uuidv4 } = require('uuid');
 const { getDb } = require('../db');
 const { requireAuth } = require('../middleware/auth');
+const { collectFolderTreeIds, permanentlyDeleteFiles } = require('../telegram/delete');
 
 const router = express.Router();
 router.use(requireAuth);
@@ -181,20 +182,22 @@ router.delete('/:id', async (req, res) => {
     });
     if (!existing.rows[0]) return res.status(404).json({ error: 'Folder not found' });
 
-    // Move files inside this folder to root trash or unlink folder_id
-    await db.execute({
-      sql: 'UPDATE files SET folder_id = NULL, is_trashed = 1, trashed_at = ? WHERE folder_id = ? AND user_id = ?',
-      args: [new Date().toISOString(), req.params.id, req.user.id],
+    const allFolderIds = await collectFolderTreeIds(db, req.user.id, [req.params.id]);
+    const folderPlaceholders = allFolderIds.map(() => '?').join(',');
+
+    const folderFilesRes = await db.execute({
+      sql: `SELECT * FROM files WHERE user_id = ? AND folder_id IN (${folderPlaceholders})`,
+      args: [req.user.id, ...allFolderIds],
     });
+
+    const delRes = await permanentlyDeleteFiles(db, req.user.id, folderFilesRes.rows);
+
     await db.execute({
-      sql: 'UPDATE folders SET parent_id = NULL WHERE parent_id = ? AND user_id = ?',
-      args: [req.params.id, req.user.id],
+      sql: `DELETE FROM folders WHERE user_id = ? AND id IN (${folderPlaceholders})`,
+      args: [req.user.id, ...allFolderIds],
     });
-    await db.execute({
-      sql: 'DELETE FROM folders WHERE id = ? AND user_id = ?',
-      args: [req.params.id, req.user.id],
-    });
-    res.json({ ok: true });
+
+    res.json({ ok: true, deletedFolders: allFolderIds.length, ...delRes });
   } catch (err) {
     console.error('[Folders] Delete error:', err);
     res.status(500).json({ error: 'Failed to delete folder' });

@@ -27,3 +27,7 @@ services:
         sync: false
       - key: TURSO_AUTH_TOKEN
         sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: SESSION_ENC_KEY
+        sync: false

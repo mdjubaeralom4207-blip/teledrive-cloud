@@ -135,3 +135,14 @@ export async function nativeCancelUpload(jobId = '') {
     // ignore
   }
 }
+
+export async function nativeRetryUpload(jobId = '') {
+  const plugin = getPlugin();
+  if (!plugin || typeof plugin.retryNativeUpload !== 'function') return false;
+  try {
+    await plugin.retryNativeUpload({ jobId: jobId || '' });
+    return true;
+  } catch {
+    return false;
+  }
+}

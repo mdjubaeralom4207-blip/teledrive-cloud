@@ -5,25 +5,43 @@ const { JWT_SECRET } = require('../config');
 const { getDb } = require('../db');
 const { hashPassword, verifyPassword, generateToken } = require('../crypto');
 const { requireAuth, optionalAuth } = require('../middleware/auth');
+const { createRateLimiter } = require('../middleware/rateLimit');
 
 const router = express.Router();
+
+const shareUnlockLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 15,
+  keyPrefix: 'share-unlock',
+  message: 'Too many password attempts. Please try again later.',
+});
+const shareRequestLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  keyPrefix: 'share-request',
+  message: 'Too many access requests. Please try again later.',
+});
 
 function signShareUnlockToken(scope, targetId) {
   return jwt.sign({ type: 'share_unlock', scope, targetId }, JWT_SECRET, { expiresIn: '6h' });
 }
 
-function verifyShareUnlockToken(token, expectedScope, expectedTargetId) {
-  if (!token) return false;
+function decodeShareUnlockToken(token, expectedScope) {
+  if (!token) return null;
   try {
     const payload = jwt.verify(String(token), JWT_SECRET);
-    return (
-      payload?.type === 'share_unlock' &&
-      payload?.scope === expectedScope &&
-      payload?.targetId === expectedTargetId
-    );
+    if (payload?.type === 'share_unlock' && payload?.scope === expectedScope && payload?.targetId) {
+      return payload.targetId;
+    }
+    return null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+function verifyShareUnlockToken(token, expectedScope, expectedTargetId) {
+  const targetId = decodeShareUnlockToken(token, expectedScope);
+  return targetId !== null && String(targetId) === String(expectedTargetId);
 }
 
 function isExpired(isoDate) {
@@ -114,7 +132,7 @@ router.get('/public/:shareToken', optionalAuth, async (req, res) => {
   }
 });
 
-router.post('/public/:shareToken/unlock', async (req, res) => {
+router.post('/public/:shareToken/unlock', shareUnlockLimiter, async (req, res) => {
   try {
     const db = getDb();
     const resFile = await db.execute({
@@ -139,7 +157,7 @@ router.post('/public/:shareToken/unlock', async (req, res) => {
   }
 });
 
-router.post('/public/:shareToken/request', optionalAuth, async (req, res) => {
+router.post('/public/:shareToken/request', shareRequestLimiter, optionalAuth, async (req, res) => {
   try {
     const db = getDb();
     const resFile = await db.execute({
@@ -218,10 +236,51 @@ router.get('/public-folder/:shareToken', optionalAuth, async (req, res) => {
       }
     }
 
-    const filesRes = await db.execute({
-      sql: 'SELECT id, name, mime_type, size, duration, thumbnail, created_at FROM files WHERE folder_id = ? AND is_trashed = 0 ORDER BY created_at DESC',
-      args: [folder.id],
-    });
+    const requestedSubId = req.query.subFolderId ? String(req.query.subFolderId).trim() : '';
+    let activeFolder = folder;
+    let breadcrumbs = [{ id: folder.id, name: folder.name }];
+
+    if (requestedSubId && requestedSubId !== String(folder.id)) {
+      const chain = [];
+      let cursorId = requestedSubId;
+      let guard = 0;
+      let reachedRoot = false;
+
+      while (cursorId && guard < 20) {
+        guard += 1;
+        const subRes = await db.execute({
+          sql: 'SELECT id, name, parent_id, color, is_trashed, created_at FROM folders WHERE id = ? AND user_id = ?',
+          args: [cursorId, folder.user_id],
+        });
+        const node = subRes.rows[0];
+        if (!node || node.is_trashed) break;
+        chain.unshift({ id: node.id, name: node.name });
+        if (String(node.id) === String(folder.id)) {
+          reachedRoot = true;
+          break;
+        }
+        if (guard === 1) {
+          activeFolder = node;
+        }
+        cursorId = node.parent_id;
+      }
+
+      if (!reachedRoot) {
+        return res.status(404).json({ error: 'Subfolder not found in this shared folder' });
+      }
+      breadcrumbs = chain;
+    }
+
+    const [subfoldersRes, filesRes] = await Promise.all([
+      db.execute({
+        sql: 'SELECT id, name, color, created_at FROM folders WHERE user_id = ? AND parent_id = ? AND is_trashed = 0 ORDER BY name ASC',
+        args: [folder.user_id, activeFolder.id],
+      }),
+      db.execute({
+        sql: 'SELECT id, name, mime_type, size, duration, thumbnail, created_at FROM files WHERE user_id = ? AND folder_id = ? AND is_trashed = 0 ORDER BY created_at DESC',
+        args: [folder.user_id, activeFolder.id],
+      }),
+    ]);
 
     const folderAccessToken = signShareUnlockToken('folder', folder.id);
     res.json({
@@ -236,6 +295,13 @@ router.get('/public-folder/:shareToken', optionalAuth, async (req, res) => {
         share_expires_at: folder.share_expires_at,
         created_at: folder.created_at,
       },
+      activeFolder: {
+        id: activeFolder.id,
+        name: activeFolder.name,
+        color: activeFolder.color,
+      },
+      breadcrumbs,
+      subfolders: subfoldersRes.rows,
       files: filesRes.rows,
     });
   } catch (err) {
@@ -244,7 +310,7 @@ router.get('/public-folder/:shareToken', optionalAuth, async (req, res) => {
   }
 });
 
-router.post('/public-folder/:shareToken/unlock', async (req, res) => {
+router.post('/public-folder/:shareToken/unlock', shareUnlockLimiter, async (req, res) => {
   try {
     const db = getDb();
     const resFolder = await db.execute({
@@ -568,3 +634,4 @@ router.patch('/:fileId/requests/:reqId', async (req, res) => {
 
 module.exports = router;
 module.exports.verifyShareUnlockToken = verifyShareUnlockToken;
+module.exports.decodeShareUnlockToken = decodeShareUnlockToken;

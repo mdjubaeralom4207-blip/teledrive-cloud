@@ -17,33 +17,53 @@ const {
   setUserStorageTarget,
 } = require('../telegram/manager');
 const { sanitizeUser } = require('./auth');
+const { createRateLimiter } = require('../middleware/rateLimit');
 
 const router = express.Router();
 router.use(requireAuth);
 
-router.patch('/profile', async (req, res) => {
+const accountSecLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  keyPrefix: 'account-sec',
+  message: 'Too many security attempts. Please try again later.',
+});
+const telegramAuthLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  keyPrefix: 'tg-auth',
+  message: 'Too many Telegram verification attempts. Please try again later.',
+});
+
+function isDemoAccount(user) {
+  return String(user?.email || '').toLowerCase() === 'demo@teledrive.cloud';
+}
+
+function rejectIfDemo(req, res, next) {
+  if (isDemoAccount(req.user)) {
+    return res.status(403).json({
+      error: 'Demo account settings cannot be modified. Create a free account for full access!',
+    });
+  }
+  next();
+}
+
+router.patch('/profile', rejectIfDemo, async (req, res) => {
   try {
     const fullName = String(req.body.fullName || '').trim();
-    const email = String(req.body.email || '').trim().toLowerCase();
+    const requestedEmail =
+      req.body.email !== undefined ? String(req.body.email || '').trim().toLowerCase() : null;
     if (!fullName) return res.status(400).json({ error: 'Full name cannot be empty' });
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      return res.status(400).json({ error: 'Invalid email address' });
+    if (requestedEmail !== null && requestedEmail !== req.user.email.toLowerCase()) {
+      return res.status(400).json({
+        error: 'Account email cannot be changed directly for security reasons',
+      });
     }
 
     const db = getDb();
-    if (email !== req.user.email.toLowerCase()) {
-      const conflict = await db.execute({
-        sql: 'SELECT id FROM users WHERE email = ? AND id != ?',
-        args: [email, req.user.id],
-      });
-      if (conflict.rows[0]) {
-        return res.status(409).json({ error: 'Email is already in use by another account' });
-      }
-    }
-
     await db.execute({
-      sql: 'UPDATE users SET full_name = ?, email = ? WHERE id = ?',
-      args: [fullName, email, req.user.id],
+      sql: 'UPDATE users SET full_name = ? WHERE id = ?',
+      args: [fullName, req.user.id],
     });
     invalidateUserCache(req.user.id);
 
@@ -55,7 +75,7 @@ router.patch('/profile', async (req, res) => {
   }
 });
 
-router.post('/password', async (req, res) => {
+router.post('/password', rejectIfDemo, accountSecLimiter, async (req, res) => {
   try {
     const currentPassword = String(req.body.currentPassword || '');
     const newPassword = String(req.body.newPassword || '');
@@ -78,7 +98,7 @@ router.post('/password', async (req, res) => {
   }
 });
 
-router.post('/2fa/setup', async (req, res) => {
+router.post('/2fa/setup', rejectIfDemo, async (req, res) => {
   try {
     const secret = generateTotpSecret();
     const db = getDb();
@@ -93,7 +113,7 @@ router.post('/2fa/setup', async (req, res) => {
   }
 });
 
-router.post('/2fa/enable', async (req, res) => {
+router.post('/2fa/enable', rejectIfDemo, accountSecLimiter, async (req, res) => {
   try {
     const code = String(req.body.code || '').trim();
     const db = getDb();
@@ -110,9 +130,22 @@ router.post('/2fa/enable', async (req, res) => {
   }
 });
 
-router.post('/2fa/disable', async (req, res) => {
+router.post('/2fa/disable', rejectIfDemo, accountSecLimiter, async (req, res) => {
   try {
+    const currentPassword = String(req.body?.currentPassword || '');
+    if (!currentPassword) {
+      return res.status(401).json({ error: 'Current password is required to disable 2FA' });
+    }
     const db = getDb();
+    const userRes = await db.execute({
+      sql: 'SELECT password_hash FROM users WHERE id = ?',
+      args: [req.user.id],
+    });
+    const row = userRes.rows[0];
+    if (!row || !(await verifyPassword(currentPassword, row.password_hash))) {
+      return res.status(401).json({ error: 'Current password is incorrect' });
+    }
+
     await db.execute({
       sql: 'UPDATE users SET totp_enabled = 0, totp_secret = NULL WHERE id = ?',
       args: [req.user.id],
@@ -149,7 +182,7 @@ router.get('/telegram/channels', async (req, res) => {
   }
 });
 
-router.post('/telegram/storage-target', async (req, res) => {
+router.post('/telegram/storage-target', rejectIfDemo, async (req, res) => {
   try {
     const result = await setUserStorageTarget(req.user.id, {
       chatId: req.body.chatId,
@@ -161,7 +194,7 @@ router.post('/telegram/storage-target', async (req, res) => {
   }
 });
 
-router.post('/telegram/send-code', async (req, res) => {
+router.post('/telegram/send-code', rejectIfDemo, telegramAuthLimiter, async (req, res) => {
   try {
     const result = await startPhoneAuth(req.user.id, req.body.phoneNumber);
     res.json(result);
@@ -170,7 +203,7 @@ router.post('/telegram/send-code', async (req, res) => {
   }
 });
 
-router.post('/telegram/verify-code', async (req, res) => {
+router.post('/telegram/verify-code', rejectIfDemo, telegramAuthLimiter, async (req, res) => {
   try {
     const result = await verifyPhoneCode(req.user.id, req.body.code);
     res.json(result);
@@ -179,7 +212,7 @@ router.post('/telegram/verify-code', async (req, res) => {
   }
 });
 
-router.post('/telegram/verify-2fa', async (req, res) => {
+router.post('/telegram/verify-2fa', rejectIfDemo, telegramAuthLimiter, async (req, res) => {
   try {
     const result = await verifyTwoFactorPassword(req.user.id, req.body.password);
     res.json(result);
@@ -188,7 +221,7 @@ router.post('/telegram/verify-2fa', async (req, res) => {
   }
 });
 
-router.post('/telegram/disconnect', async (req, res) => {
+router.post('/telegram/disconnect', rejectIfDemo, async (req, res) => {
   try {
     await disconnectUser(req.user.id);
     res.json({ ok: true, connected: false });

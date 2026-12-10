@@ -18,6 +18,15 @@ const TURSO_AUTH_TOKEN = (process.env.TURSO_AUTH_TOKEN || '').trim();
 const PORT = parseInt(process.env.PORT || '7860', 10);
 const APP_URL = (process.env.APP_URL || `http://localhost:${PORT}`).replace(/\/+$/, '');
 const NODE_ENV = process.env.NODE_ENV || 'development';
+const APK_VERSION = (process.env.APK_VERSION || '2.2').trim();
+const APK_RELEASES_URL = (
+  process.env.APK_RELEASES_URL ||
+  'https://github.com/mdjubaeralom4207-blip/teledrive-cloud/releases/latest'
+).trim();
+const APK_DOWNLOAD_URL = (
+  process.env.APK_DOWNLOAD_URL ||
+  'https://github.com/mdjubaeralom4207-blip/teledrive-cloud/releases/latest/download/TeleDrive-Cloud.apk'
+).trim();
 
 const derivedSeed = `${TELEGRAM_API_HASH}:${TURSO_AUTH_TOKEN || 'local-dev-key'}`;
 const JWT_SECRET =
@@ -28,6 +37,19 @@ const SESSION_ENC_KEY =
   process.env.SESSION_ENC_KEY && process.env.SESSION_ENC_KEY.trim().length >= 32
     ? crypto.createHash('sha256').update(process.env.SESSION_ENC_KEY.trim()).digest()
     : crypto.createHash('sha256').update(`enc:${derivedSeed}`).digest();
+
+if (NODE_ENV === 'production') {
+  if (!process.env.JWT_SECRET || !process.env.JWT_SECRET.trim()) {
+    console.warn(
+      '[Security] WARNING: JWT_SECRET is not set. Set a strong dedicated JWT_SECRET in your environment variables.'
+    );
+  }
+  if (!process.env.SESSION_ENC_KEY || process.env.SESSION_ENC_KEY.trim().length < 32) {
+    console.warn(
+      '[Security] WARNING: SESSION_ENC_KEY (32+ chars) is not set. Set a dedicated SESSION_ENC_KEY to protect Telegram sessions across database credential rotations.'
+    );
+  }
+}
 
 module.exports = {
   PORT,
@@ -43,4 +65,7 @@ module.exports = {
   TURSO_AUTH_TOKEN,
   JWT_SECRET,
   SESSION_ENC_KEY,
+  APK_VERSION,
+  APK_RELEASES_URL,
+  APK_DOWNLOAD_URL,
 };

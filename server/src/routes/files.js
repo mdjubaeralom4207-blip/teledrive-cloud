@@ -10,7 +10,7 @@ const {
   cancelUpload,
 } = require('../telegram/upload');
 const { importTelegramLink, syncStorageChannel } = require('../telegram/importer');
-const { getClientForUser, resolveEntityWithFallback } = require('../telegram/manager');
+const { collectFolderTreeIds, permanentlyDeleteFiles } = require('../telegram/delete');
 
 const router = express.Router();
 router.use(requireAuth);
@@ -83,6 +83,8 @@ async function listFilesForUser(db, user, { section, folderId, category, search,
     conditions.push('is_trashed = 1');
   } else {
     conditions.push('is_trashed = 0');
+    conditions.push('(folder_id IS NULL OR folder_id NOT IN (SELECT id FROM folders WHERE user_id = ? AND is_trashed = 1))');
+    args.push(user.id);
   }
 
   if (section === 'imported') {
@@ -114,14 +116,35 @@ async function listFilesForUser(db, user, { section, folderId, category, search,
 }
 
 async function listFoldersForUser(db, userId, { section, folderId, search }) {
-  if (section !== 'drive' || search) return [];
+  if (section === 'trash') {
+    const res = await db.execute({
+      sql: 'SELECT * FROM folders WHERE user_id = ? AND is_trashed = 1 ORDER BY trashed_at DESC',
+      args: [userId],
+    });
+    return res.rows;
+  }
+  if (section === 'starred') {
+    const res = await db.execute({
+      sql: 'SELECT * FROM folders WHERE user_id = ? AND is_trashed = 0 AND is_starred = 1 ORDER BY name ASC',
+      args: [userId],
+    });
+    return res.rows;
+  }
+  if (section === 'shared' || section === 'imported') return [];
+  if (search) {
+    const res = await db.execute({
+      sql: 'SELECT * FROM folders WHERE user_id = ? AND is_trashed = 0 AND LOWER(name) LIKE ? ORDER BY name ASC',
+      args: [userId, `%${search}%`],
+    });
+    return res.rows;
+  }
   const res = folderId
     ? await db.execute({
-        sql: 'SELECT * FROM folders WHERE user_id = ? AND parent_id = ? ORDER BY name ASC',
+        sql: 'SELECT * FROM folders WHERE user_id = ? AND is_trashed = 0 AND parent_id = ? ORDER BY name ASC',
         args: [userId, folderId],
       })
     : await db.execute({
-        sql: 'SELECT * FROM folders WHERE user_id = ? AND parent_id IS NULL ORDER BY name ASC',
+        sql: 'SELECT * FROM folders WHERE user_id = ? AND is_trashed = 0 AND parent_id IS NULL ORDER BY name ASC',
         args: [userId],
       });
   return res.rows;
@@ -199,6 +222,14 @@ router.post('/upload/init', async (req, res) => {
   try {
     const { folderId, name, size, mimeType, totalChunks, chunkSize, fingerprint, thumbnail, duration } = req.body;
     if (!name) return res.status(400).json({ error: 'File name is required' });
+    if (
+      String(req.user?.email || '').toLowerCase() === 'demo@teledrive.cloud' &&
+      Number(size || 0) > 5 * 1024 * 1024
+    ) {
+      return res.status(403).json({
+        error: 'Demo uploads are limited to 5 MB. Create a free account for 2.0 GB uploads!',
+      });
+    }
     const result = await initUpload({
       userId: req.user.id,
       folderId: folderId || null,
@@ -224,32 +255,39 @@ router.post(
     try {
       const chunkIndex = req.query.index || req.headers['x-chunk-index'] || 0;
       const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
-      const result = await appendChunk(req.params.uploadId, chunkIndex, buf);
+      const result = await appendChunk(req.params.uploadId, chunkIndex, buf, req.user.id);
       res.json(result);
     } catch (err) {
-      res.status(400).json({ error: err.message || 'Chunk upload failed' });
+      res.status(err.status || 400).json({
+        error: err.message || 'Chunk upload failed',
+        code: err.code || undefined,
+      });
     }
   }
 );
 
 router.post('/upload/:uploadId/complete', async (req, res) => {
   try {
-    const result = await completeUpload(req.params.uploadId);
+    const result = await completeUpload(req.params.uploadId, req.user.id);
     res.json(result);
   } catch (err) {
-    res.status(400).json({ error: err.message || 'Failed to finalize upload' });
+    res.status(err.status || 400).json({ error: err.message || 'Failed to finalize upload' });
   }
 });
 
 router.get('/upload/:uploadId/status', (req, res) => {
-  const status = getUploadStatus(req.params.uploadId);
+  const status = getUploadStatus(req.params.uploadId, req.user.id);
   if (!status) return res.status(404).json({ error: 'Upload job not found' });
   res.json(status);
 });
 
 router.delete('/upload/:uploadId', async (req, res) => {
-  await cancelUpload(req.params.uploadId);
-  res.json({ ok: true });
+  try {
+    await cancelUpload(req.params.uploadId, req.user.id);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(err.status || 400).json({ error: err.message || 'Failed to cancel upload' });
+  }
 });
 
 // Zero-wait Telegram Channel Link Importer
@@ -332,6 +370,7 @@ router.post('/bulk', async (req, res) => {
 
     const now = new Date().toISOString();
 
+    let bulkExtra = {};
     if (action === 'trash') {
       for (const f of owned) {
         await db.execute({
@@ -362,61 +401,69 @@ router.post('/bulk', async (req, res) => {
         });
       }
     } else if (action === 'delete') {
-      const client = await getClientForUser(req.user.id).catch(() => null);
-      for (const f of owned) {
-        if (f.storage_type === 'local' && f.local_path) {
-          await fs.promises.unlink(f.local_path).catch(() => {});
-        } else if (f.storage_type === 'telegram' && f.tg_message_id && client) {
-          try {
-            const targetEntity = await resolveEntityWithFallback(client, f.tg_chat_id || 'me');
-            await client.deleteMessages(targetEntity, [Number(f.tg_message_id)], { revoke: true });
-          } catch {}
-        }
-        await db.execute({ sql: 'DELETE FROM file_shares WHERE file_id = ?', args: [f.id] });
-        await db.execute({ sql: 'DELETE FROM access_requests WHERE file_id = ?', args: [f.id] });
-        await db.execute({ sql: 'DELETE FROM files WHERE id = ?', args: [f.id] });
-      }
+      const delRes = await permanentlyDeleteFiles(db, req.user.id, owned);
+      bulkExtra = {
+        telegramDeleted: delRes.telegramDeleted,
+        telegramWarning: delRes.telegramWarning,
+      };
     } else {
       return res.status(400).json({ error: 'Unsupported bulk action' });
     }
 
-    res.json({ ok: true, affected: owned.length });
+    res.json({ ok: true, affected: owned.length, ...bulkExtra });
   } catch (err) {
     console.error('[Bulk] Error:', err);
     res.status(500).json({ error: 'Bulk action failed' });
   }
 });
 
-// Empty Trash (permanently deletes all trashed files & folders)
+// Empty Trash (permanently deletes all trashed files & folders, including nested folder contents)
 router.delete('/trash/empty', async (req, res) => {
   try {
     const db = getDb();
-    const trashedFiles = await db.execute({
+    const trashedFilesRes = await db.execute({
       sql: 'SELECT * FROM files WHERE user_id = ? AND is_trashed = 1',
       args: [req.user.id],
     });
 
-    const client = await getClientForUser(req.user.id).catch(() => null);
-    for (const f of trashedFiles.rows) {
-      if (f.storage_type === 'local' && f.local_path) {
-        await fs.promises.unlink(f.local_path).catch(() => {});
-      } else if (f.storage_type === 'telegram' && f.tg_message_id && client) {
-        try {
-          const targetEntity = await resolveEntityWithFallback(client, f.tg_chat_id || 'me');
-          await client.deleteMessages(targetEntity, [Number(f.tg_message_id)], { revoke: true });
-        } catch {}
-      }
-      await db.execute({ sql: 'DELETE FROM file_shares WHERE file_id = ?', args: [f.id] });
-      await db.execute({ sql: 'DELETE FROM access_requests WHERE file_id = ?', args: [f.id] });
-      await db.execute({ sql: 'DELETE FROM files WHERE id = ?', args: [f.id] });
-    }
-
-    await db.execute({
-      sql: 'DELETE FROM folders WHERE user_id = ? AND is_trashed = 1',
+    const trashedFoldersRes = await db.execute({
+      sql: 'SELECT id FROM folders WHERE user_id = ? AND is_trashed = 1',
       args: [req.user.id],
     });
+    const trashedRootFolderIds = trashedFoldersRes.rows.map((r) => String(r.id));
+    const allTrashedFolderIds =
+      trashedRootFolderIds.length > 0
+        ? await collectFolderTreeIds(db, req.user.id, trashedRootFolderIds)
+        : [];
 
-    res.json({ ok: true, deletedFiles: trashedFiles.rows.length });
+    let nestedFolderFiles = [];
+    if (allTrashedFolderIds.length > 0) {
+      const folderPlaceholders = allTrashedFolderIds.map(() => '?').join(',');
+      const nestedRes = await db.execute({
+        sql: `SELECT * FROM files WHERE user_id = ? AND folder_id IN (${folderPlaceholders})`,
+        args: [req.user.id, ...allTrashedFolderIds],
+      });
+      nestedFolderFiles = nestedRes.rows;
+    }
+
+    const combinedFiles = [...trashedFilesRes.rows, ...nestedFolderFiles];
+    const delRes = await permanentlyDeleteFiles(db, req.user.id, combinedFiles);
+
+    if (allTrashedFolderIds.length > 0) {
+      const folderPlaceholders = allTrashedFolderIds.map(() => '?').join(',');
+      await db.execute({
+        sql: `DELETE FROM folders WHERE user_id = ? AND id IN (${folderPlaceholders})`,
+        args: [req.user.id, ...allTrashedFolderIds],
+      });
+    }
+
+    res.json({
+      ok: true,
+      deletedFiles: delRes.deletedFiles,
+      deletedFolders: allTrashedFolderIds.length,
+      telegramDeleted: delRes.telegramDeleted,
+      telegramWarning: delRes.telegramWarning,
+    });
   } catch (err) {
     console.error('[EmptyTrash] Error:', err);
     res.status(500).json({ error: 'Failed to empty trash' });
@@ -525,27 +572,13 @@ router.delete('/:id', async (req, res) => {
     const file = existing.rows[0];
     if (!file) return res.status(404).json({ error: 'File not found' });
 
-    if (file.storage_type === 'local' && file.local_path) {
-      await fs.promises.unlink(file.local_path).catch(() => {});
-    } else if (file.storage_type === 'telegram' && file.tg_message_id) {
-      try {
-        const client = await getClientForUser(req.user.id);
-        if (client) {
-          const targetEntity = await resolveEntityWithFallback(client, file.tg_chat_id || 'me');
-          await client.deleteMessages(targetEntity, [Number(file.tg_message_id)], {
-            revoke: true,
-          });
-        }
-      } catch (e) {
-        console.warn('[Files] Telegram message delete skipped:', e.message);
-      }
-    }
+    const delRes = await permanentlyDeleteFiles(db, req.user.id, [file]);
 
-    await db.execute({ sql: 'DELETE FROM file_shares WHERE file_id = ?', args: [file.id] });
-    await db.execute({ sql: 'DELETE FROM access_requests WHERE file_id = ?', args: [file.id] });
-    await db.execute({ sql: 'DELETE FROM files WHERE id = ?', args: [file.id] });
-
-    res.json({ ok: true });
+    res.json({
+      ok: true,
+      telegramDeleted: delRes.telegramDeleted,
+      telegramWarning: delRes.telegramWarning,
+    });
   } catch (err) {
     console.error('[Files] Delete error:', err);
     res.status(500).json({ error: 'Failed to delete file' });

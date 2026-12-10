@@ -11,14 +11,30 @@ import {
   nativePauseUpload,
   nativeResumeUpload,
   nativeCancelUpload,
+  nativeRetryUpload,
 } from '../utils/nativeBridge';
 
 const UploadContext = createContext(null);
 
-const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB = 8 * 512 KB (aligned to Telegram MTProto part size)
+const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB = 4 * 512 KB (aligned to Telegram MTProto part size)
 const CHUNK_CONCURRENCY = 2;
-const MAX_CONCURRENT_FILES = 2;
-const MAX_CHUNK_RETRIES = 4;
+const MAX_CONCURRENT_FILES = 1;
+const MAX_CHUNK_RETRIES = 8;
+const MAX_SESSION_RESTARTS = 2;
+
+function isTransientError(err) {
+  if (!err) return false;
+  const status = Number(err.status || 0);
+  if (status === 408 || status === 429 || status >= 500) return true;
+  const msg = String(err.message || '');
+  return /502|503|504|429|network|failed to fetch|timed out|timeout|load failed/i.test(msg);
+}
+
+function isSessionExpiredError(err) {
+  if (!err) return false;
+  if (err.code === 'SESSION_EXPIRED' || err.data?.code === 'SESSION_EXPIRED') return true;
+  return /upload session not found/i.test(String(err.message || ''));
+}
 
 async function sendSystemNotification(title, body, tag = 'teledrive-upload') {
   if (typeof window === 'undefined' || !('Notification' in window)) return;
@@ -60,6 +76,7 @@ export function UploadProvider({ children }) {
   const runningCountRef = useRef(0);
   const wakeLockRef = useRef(null);
   const lastNativeNoticeMapRef = useRef(new Map());
+  const taskMetaMapRef = useRef(new Map());
 
   useEffect(() => {
     queueRef.current = queue;
@@ -266,6 +283,39 @@ export function UploadProvider({ children }) {
     setQueue((prev) => prev.map((j) => (j.localId === localId ? { ...j, ...patch } : j)));
   }, []);
 
+  const apiFetchWithRetry = useCallback(
+    async (path, options, { localId = null, label = 'request', maxRetries = 8 } = {}) => {
+      let attempt = 0;
+      while (true) {
+        if (localId && cancelledRef.current.has(localId)) {
+          throw new Error('Cancelled');
+        }
+        while (localId && pausedRef.current.has(localId)) {
+          if (cancelledRef.current.has(localId)) throw new Error('Cancelled');
+          await new Promise((r) => setTimeout(r, 300));
+        }
+        try {
+          return await apiFetch(path, options);
+        } catch (err) {
+          attempt += 1;
+          if ((localId && cancelledRef.current.has(localId)) || !isTransientError(err) || attempt > maxRetries) {
+            throw err;
+          }
+          const waitMs = Math.min(15000, 2000 * attempt);
+          const waitSec = Math.round(waitMs / 1000);
+          if (localId) {
+            updateJob(localId, {
+              phase: `Server busy (${err.status || 'retry'}) — retrying ${label} (${attempt}/${maxRetries}) in ${waitSec}s...`,
+              speedBps: 0,
+            });
+          }
+          await new Promise((r) => setTimeout(r, waitMs));
+        }
+      }
+    },
+    [updateJob]
+  );
+
   const uploadSingleChunk = (uploadId, chunkIndex, blob, onProgress) => {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
@@ -281,10 +331,16 @@ export function UploadProvider({ children }) {
           resolve(JSON.parse(xhr.responseText || '{}'));
         } else {
           let errMsg = `Chunk failed (${xhr.status})`;
+          let errCode;
           try {
-            errMsg = JSON.parse(xhr.responseText)?.error || errMsg;
+            const parsed = JSON.parse(xhr.responseText);
+            errMsg = parsed?.error || errMsg;
+            errCode = parsed?.code;
           } catch {}
-          reject(new Error(errMsg));
+          const err = new Error(errMsg);
+          err.status = xhr.status;
+          err.code = errCode;
+          reject(err);
         }
       };
       xhr.onerror = () => reject(new Error('Network error during chunk upload'));
@@ -302,15 +358,21 @@ export function UploadProvider({ children }) {
       try {
         return await uploadSingleChunk(uploadId, chunkIndex, blob, onProgress);
       } catch (err) {
+        if (isSessionExpiredError(err)) {
+          throw err;
+        }
         attempt += 1;
-        if (attempt > MAX_CHUNK_RETRIES || cancelledRef.current.has(localId)) {
+        if (attempt > MAX_CHUNK_RETRIES || cancelledRef.current.has(localId) || !isTransientError(err)) {
           throw err;
         }
         onProgress(0);
+        const waitMs = Math.min(15000, 2000 * attempt);
+        const waitSec = Math.round(waitMs / 1000);
         updateJob(localId, {
-          phase: `Retrying chunk ${chunkIndex + 1} (${attempt}/${MAX_CHUNK_RETRIES})...`,
+          phase: `Retrying chunk ${chunkIndex + 1} (${attempt}/${MAX_CHUNK_RETRIES}) in ${waitSec}s...`,
+          speedBps: 0,
         });
-        await new Promise((r) => setTimeout(r, Math.min(6000, 1000 * attempt)));
+        await new Promise((r) => setTimeout(r, waitMs));
       }
     }
   };
@@ -325,192 +387,236 @@ export function UploadProvider({ children }) {
         updateJob(localId, { phase: 'Generating thumbnail & metadata...' });
         const { thumbnail, duration } = await extractMediaMeta(file);
 
-        updateJob(localId, { phase: 'Initializing Cloud Stream' });
-        const initRes = await apiFetch('/files/upload/init', {
-          method: 'POST',
-          body: {
-            folderId: folderId || null,
-            name: file.name,
-            size: file.size,
-            mimeType: file.type || 'application/octet-stream',
-            totalChunks,
-            chunkSize: CHUNK_SIZE,
-            fingerprint,
-            thumbnail,
-            duration,
-          },
-        });
-        uploadId = initRes.uploadId;
-        const alreadyDoneSet = new Set(initRes.uploadedChunks || []);
-        const chunkBytes = new Map();
+        for (let sessionAttempt = 0; sessionAttempt <= MAX_SESSION_RESTARTS; sessionAttempt += 1) {
+          if (cancelledRef.current.has(localId)) return;
+          uploadId = null;
 
-        for (const cIdx of alreadyDoneSet) {
-          const s = cIdx * CHUNK_SIZE;
-          const e = Math.min(file.size, s + CHUNK_SIZE);
-          chunkBytes.set(cIdx, Math.max(0, e - s));
-        }
-
-        if (initRes.resumed && alreadyDoneSet.size > 0) {
-          const resumedBytes = Array.from(chunkBytes.values()).reduce((a, b) => a + b, 0);
-          const resumedPct = file.size > 0 ? Math.min(99, Math.round((resumedBytes / file.size) * 100)) : 0;
-          showToast(`Resuming "${file.name}" from ${resumedPct}%`, 'info');
           updateJob(localId, {
-            uploadId,
-            uploadedBytes: resumedBytes,
-            percent: resumedPct,
-            phase: `Resumed from ${resumedPct}%`,
+            phase:
+              sessionAttempt > 0
+                ? 'Re-initializing Cloud Stream after server restart...'
+                : 'Initializing Cloud Stream',
           });
-          if (isNativeApp()) {
-            nativeStartNotice({
-              jobId: localId,
-              title: `Resuming ${file.name}`,
-              text: `Resumed from ${resumedPct}%`,
-              progress: resumedPct,
+
+          const initRes = await apiFetchWithRetry(
+            '/files/upload/init',
+            {
+              method: 'POST',
+              body: {
+                folderId: folderId || null,
+                name: file.name,
+                size: file.size,
+                mimeType: file.type || 'application/octet-stream',
+                totalChunks,
+                chunkSize: CHUNK_SIZE,
+                fingerprint,
+                thumbnail,
+                duration,
+              },
+            },
+            { localId, label: 'init' }
+          );
+
+          uploadId = initRes.uploadId;
+          const alreadyDoneSet = new Set(initRes.uploadedChunks || []);
+          const chunkBytes = new Map();
+
+          for (const cIdx of alreadyDoneSet) {
+            const s = cIdx * CHUNK_SIZE;
+            const e = Math.min(file.size, s + CHUNK_SIZE);
+            chunkBytes.set(cIdx, Math.max(0, e - s));
+          }
+
+          if (initRes.resumed && alreadyDoneSet.size > 0) {
+            const resumedBytes = Array.from(chunkBytes.values()).reduce((a, b) => a + b, 0);
+            const resumedPct = file.size > 0 ? Math.min(99, Math.round((resumedBytes / file.size) * 100)) : 0;
+            showToast(`Resuming "${file.name}" from ${resumedPct}%`, 'info');
+            updateJob(localId, {
+              uploadId,
+              uploadedBytes: resumedBytes,
+              percent: resumedPct,
+              phase: `Resumed from ${resumedPct}%`,
             });
-          }
-        } else {
-          updateJob(localId, { uploadId, phase: 'Uploading directly to Cloud' });
-          sendSystemNotification('Uploading to TeleDrive Cloud', `Uploading ${file.name}...`, `upload-${localId}`);
-          if (isNativeApp()) {
-            nativeStartNotice({
-              jobId: localId,
-              title: `Uploading ${file.name}`,
-              text: 'Connecting to TeleDrive Cloud...',
-              progress: 0,
-            });
-          }
-        }
-
-        const startTime = Date.now();
-        const baseResumedBytes = Array.from(chunkBytes.values()).reduce((a, b) => a + b, 0);
-        let lastNotifPct = -25;
-
-        const reportProgress = () => {
-          let totalUploaded = 0;
-          for (const v of chunkBytes.values()) totalUploaded += v;
-          totalUploaded = Math.min(file.size, totalUploaded);
-
-          const newlyUploaded = Math.max(0, totalUploaded - baseResumedBytes);
-          const elapsedSec = Math.max(0.25, (Date.now() - startTime) / 1000);
-          const speedBps = newlyUploaded / elapsedSec;
-          const pct = file.size > 0 ? Math.min(99, Math.round((totalUploaded / file.size) * 100)) : 100;
-          const remainingBytes = Math.max(0, file.size - totalUploaded);
-          const etaSec = speedBps > 0 ? Math.round(remainingBytes / speedBps) : 0;
-
-          if (pct >= lastNotifPct + 25 && pct > 0 && pct < 100) {
-            lastNotifPct = pct;
-            sendSystemNotification(
-              `Uploading ${pct}% — TeleDrive`,
-              `${file.name} (${Math.round((speedBps / (1024 * 1024)) * 10) / 10} MB/s)`,
-              `upload-${localId}`
-            );
-          }
-
-          if (isNativeApp() && !pausedRef.current.has(localId)) {
-            const nowTs = Date.now();
-            const lastTs = lastNativeNoticeMapRef.current.get(localId) || 0;
-            if (nowTs - lastTs > 600) {
-              lastNativeNoticeMapRef.current.set(localId, nowTs);
-              const mbDone = (totalUploaded / (1024 * 1024)).toFixed(1);
-              const mbTotal = (file.size / (1024 * 1024)).toFixed(1);
-              const mbSpeed = (speedBps / (1024 * 1024)).toFixed(1);
-              nativeUpdateNotice({
+            if (isNativeApp()) {
+              nativeStartNotice({
+                jobId: localId,
+                title: `Resuming ${file.name}`,
+                text: `Resumed from ${resumedPct}%`,
+                progress: resumedPct,
+              });
+            }
+          } else {
+            updateJob(localId, { uploadId, phase: 'Uploading directly to Cloud' });
+            if (sessionAttempt === 0) {
+              sendSystemNotification('Uploading to TeleDrive Cloud', `Uploading ${file.name}...`, `upload-${localId}`);
+            }
+            if (isNativeApp()) {
+              nativeStartNotice({
                 jobId: localId,
                 title: `Uploading ${file.name}`,
-                text: `${pct}% • ${mbDone} / ${mbTotal} MB (${mbSpeed} MB/s)`,
-                progress: pct,
-                indeterminate: false,
-                isPaused: false,
+                text: 'Connecting to TeleDrive Cloud...',
+                progress: 0,
               });
             }
           }
 
-          updateJob(localId, {
-            uploadedBytes: totalUploaded,
-            percent: pct,
-            speedBps: pausedRef.current.has(localId) ? 0 : speedBps,
-            etaSec,
-          });
-        };
+          const startTime = Date.now();
+          const baseResumedBytes = Array.from(chunkBytes.values()).reduce((a, b) => a + b, 0);
+          let lastNotifPct = -25;
 
-        let nextChunkIdx = 0;
-        const worker = async () => {
-          while (true) {
-            while (pausedRef.current.has(localId)) {
+          const reportProgress = () => {
+            let totalUploaded = 0;
+            for (const v of chunkBytes.values()) totalUploaded += v;
+            totalUploaded = Math.min(file.size, totalUploaded);
+
+            const newlyUploaded = Math.max(0, totalUploaded - baseResumedBytes);
+            const elapsedSec = Math.max(0.25, (Date.now() - startTime) / 1000);
+            const speedBps = newlyUploaded / elapsedSec;
+            const pct = file.size > 0 ? Math.min(99, Math.round((totalUploaded / file.size) * 100)) : 100;
+            const remainingBytes = Math.max(0, file.size - totalUploaded);
+            const etaSec = speedBps > 0 ? Math.round(remainingBytes / speedBps) : 0;
+
+            if (pct >= lastNotifPct + 25 && pct > 0 && pct < 100) {
+              lastNotifPct = pct;
+              sendSystemNotification(
+                `Uploading ${pct}% — TeleDrive`,
+                `${file.name} (${Math.round((speedBps / (1024 * 1024)) * 10) / 10} MB/s)`,
+                `upload-${localId}`
+              );
+            }
+
+            if (isNativeApp() && !pausedRef.current.has(localId)) {
+              const nowTs = Date.now();
+              const lastTs = lastNativeNoticeMapRef.current.get(localId) || 0;
+              if (nowTs - lastTs > 600) {
+                lastNativeNoticeMapRef.current.set(localId, nowTs);
+                const mbDone = (totalUploaded / (1024 * 1024)).toFixed(1);
+                const mbTotal = (file.size / (1024 * 1024)).toFixed(1);
+                const mbSpeed = (speedBps / (1024 * 1024)).toFixed(1);
+                nativeUpdateNotice({
+                  jobId: localId,
+                  title: `Uploading ${file.name}`,
+                  text: `${pct}% • ${mbDone} / ${mbTotal} MB (${mbSpeed} MB/s)`,
+                  progress: pct,
+                  indeterminate: false,
+                  isPaused: false,
+                });
+              }
+            }
+
+            updateJob(localId, {
+              uploadedBytes: totalUploaded,
+              percent: pct,
+              speedBps: pausedRef.current.has(localId) ? 0 : speedBps,
+              etaSec,
+            });
+          };
+
+          let nextChunkIdx = 0;
+          const worker = async () => {
+            while (true) {
+              while (pausedRef.current.has(localId)) {
+                if (cancelledRef.current.has(localId)) return;
+                await new Promise((r) => setTimeout(r, 300));
+              }
               if (cancelledRef.current.has(localId)) return;
-              await new Promise((r) => setTimeout(r, 300));
-            }
-            if (cancelledRef.current.has(localId)) return;
-            const idx = nextChunkIdx;
-            nextChunkIdx += 1;
-            if (idx >= totalChunks) return;
-            if (alreadyDoneSet.has(idx)) continue;
+              const idx = nextChunkIdx;
+              nextChunkIdx += 1;
+              if (idx >= totalChunks) return;
+              if (alreadyDoneSet.has(idx)) continue;
 
-            const start = idx * CHUNK_SIZE;
-            const end = Math.min(file.size, start + CHUNK_SIZE);
-            const slice = file.slice(start, end);
+              const start = idx * CHUNK_SIZE;
+              const end = Math.min(file.size, start + CHUNK_SIZE);
+              const slice = file.slice(start, end);
 
-            await uploadChunkWithRetry(localId, uploadId, idx, slice, (loaded) => {
-              chunkBytes.set(idx, loaded);
-              reportProgress();
-            });
-            chunkBytes.set(idx, end - start);
-            reportProgress();
-          }
-        };
-
-        const workers = Array.from({ length: Math.min(CHUNK_CONCURRENCY, totalChunks) }, () => worker());
-        await Promise.all(workers);
-
-        if (cancelledRef.current.has(localId)) {
-          await apiFetch(`/files/upload/${uploadId}`, { method: 'DELETE' }).catch(() => {});
-          return;
-        }
-
-        updateJob(localId, {
-          phase: 'Finalizing Cloud Message',
-          percent: 100,
-          uploadedBytes: file.size,
-        });
-
-        const compRes = await apiFetch(`/files/upload/${uploadId}/complete`, { method: 'POST' });
-
-        if (compRes.status === 'done') {
-          updateJob(localId, { status: 'done', phase: 'Completed', cloudPercent: 100, file: compRes.file });
-          notifyComplete(compRes.file);
-          showToast(`${file.name} uploaded to TeleDrive Cloud`, 'success');
-          sendSystemNotification('Upload Complete ✓', `${file.name} is saved to TeleDrive Cloud.`, `upload-${localId}`);
-          if (isNativeApp()) {
-            lastNativeNoticeMapRef.current.delete(localId);
-            nativeFinishNotice({
-              jobId: localId,
-              title: 'Upload Complete ✓',
-              text: `${file.name} saved to TeleDrive Cloud`,
-            });
-          }
-          return;
-        }
-
-        let done = false;
-        while (!done && !cancelledRef.current.has(localId)) {
-          await new Promise((r) => setTimeout(r, 800));
-          const st = await apiFetch(`/files/upload/${uploadId}/status`);
-          if (st.status === 'done') {
-            done = true;
-            updateJob(localId, { status: 'done', phase: 'Completed', cloudPercent: 100, file: st.file });
-            notifyComplete(st.file);
-            showToast(`${file.name} uploaded to TeleDrive Cloud`, 'success');
-            sendSystemNotification('Upload Complete ✓', `${file.name} is saved to TeleDrive Cloud.`, `upload-${localId}`);
-            if (isNativeApp()) {
-              lastNativeNoticeMapRef.current.delete(localId);
-              nativeFinishNotice({
-                jobId: localId,
-                title: 'Upload Complete ✓',
-                text: `${file.name} saved to TeleDrive Cloud`,
+              await uploadChunkWithRetry(localId, uploadId, idx, slice, (loaded) => {
+                chunkBytes.set(idx, loaded);
+                reportProgress();
               });
+              chunkBytes.set(idx, end - start);
+              reportProgress();
             }
-          } else if (st.status === 'error') {
-            throw new Error(st.error || 'Cloud transfer failed');
+          };
+
+          try {
+            const workers = Array.from({ length: Math.min(CHUNK_CONCURRENCY, totalChunks) }, () => worker());
+            await Promise.all(workers);
+
+            if (cancelledRef.current.has(localId)) {
+              await apiFetch(`/files/upload/${uploadId}`, { method: 'DELETE' }).catch(() => {});
+              return;
+            }
+
+            updateJob(localId, {
+              phase: 'Finalizing Cloud Message',
+              percent: 100,
+              uploadedBytes: file.size,
+            });
+
+            const compRes = await apiFetchWithRetry(
+              `/files/upload/${uploadId}/complete`,
+              { method: 'POST' },
+              { localId, label: 'finalize' }
+            );
+
+            if (compRes.status === 'done') {
+              taskMetaMapRef.current.delete(localId);
+              updateJob(localId, { status: 'done', phase: 'Completed', cloudPercent: 100, file: compRes.file });
+              notifyComplete(compRes.file);
+              showToast(`${file.name} uploaded to TeleDrive Cloud`, 'success');
+              sendSystemNotification('Upload Complete ✓', `${file.name} is saved to TeleDrive Cloud.`, `upload-${localId}`);
+              if (isNativeApp()) {
+                lastNativeNoticeMapRef.current.delete(localId);
+                nativeFinishNotice({
+                  jobId: localId,
+                  title: 'Upload Complete ✓',
+                  text: `${file.name} saved to TeleDrive Cloud`,
+                });
+              }
+              return;
+            }
+
+            let done = false;
+            while (!done && !cancelledRef.current.has(localId)) {
+              await new Promise((r) => setTimeout(r, 800));
+              const st = await apiFetchWithRetry(
+                `/files/upload/${uploadId}/status`,
+                undefined,
+                { localId, label: 'status' }
+              );
+              if (st.status === 'done') {
+                done = true;
+                taskMetaMapRef.current.delete(localId);
+                updateJob(localId, { status: 'done', phase: 'Completed', cloudPercent: 100, file: st.file });
+                notifyComplete(st.file);
+                showToast(`${file.name} uploaded to TeleDrive Cloud`, 'success');
+                sendSystemNotification('Upload Complete ✓', `${file.name} is saved to TeleDrive Cloud.`, `upload-${localId}`);
+                if (isNativeApp()) {
+                  lastNativeNoticeMapRef.current.delete(localId);
+                  nativeFinishNotice({
+                    jobId: localId,
+                    title: 'Upload Complete ✓',
+                    text: `${file.name} saved to TeleDrive Cloud`,
+                  });
+                }
+                return;
+              } else if (st.status === 'error') {
+                throw new Error(st.error || 'Cloud transfer failed');
+              }
+            }
+            return;
+          } catch (sessionErr) {
+            if (isSessionExpiredError(sessionErr) && sessionAttempt < MAX_SESSION_RESTARTS && !cancelledRef.current.has(localId)) {
+              updateJob(localId, {
+                uploadedBytes: 0,
+                percent: 0,
+                speedBps: 0,
+                phase: 'Server restarted — restarting upload automatically...',
+              });
+              await new Promise((r) => setTimeout(r, 2500));
+              continue;
+            }
+            throw sessionErr;
           }
         }
       } catch (err) {
@@ -518,7 +624,12 @@ export function UploadProvider({ children }) {
           await apiFetch(`/files/upload/${uploadId}`, { method: 'DELETE' }).catch(() => {});
         }
         if (!cancelledRef.current.has(localId)) {
-          updateJob(localId, { status: 'error', phase: err.message || 'Upload failed', error: err.message });
+          updateJob(localId, {
+            status: 'error',
+            phase: err.message || 'Upload failed',
+            error: err.message,
+            speedBps: 0,
+          });
           showToast(`Upload failed (${file.name}): ${err.message}`, 'error');
           sendSystemNotification('Upload Failed', `${file.name}: ${err.message}`, `upload-${localId}`);
           if (isNativeApp()) {
@@ -532,7 +643,7 @@ export function UploadProvider({ children }) {
         }
       }
     },
-    [notifyComplete, showToast, updateJob]
+    [apiFetchWithRetry, notifyComplete, showToast, updateJob]
   );
 
   const pumpQueue = useCallback(() => {
@@ -569,6 +680,11 @@ export function UploadProvider({ children }) {
 
       setQueue((prev) => [...newJobs, ...prev]);
       newJobs.forEach((job, idx) => {
+        taskMetaMapRef.current.set(job.localId, {
+          file: items[idx].file,
+          folderId: items[idx].folderId,
+          displayPath: job.displayPath,
+        });
         pendingTasksRef.current.push({
           localId: job.localId,
           file: items[idx].file,
@@ -611,10 +727,14 @@ export function UploadProvider({ children }) {
             parentId = folderCache.get(currentPath);
             continue;
           }
-          const created = await apiFetch('/folders', {
-            method: 'POST',
-            body: { name: segment, color: '#2563eb', parentId },
-          });
+          const created = await apiFetchWithRetry(
+            '/folders',
+            {
+              method: 'POST',
+              body: { name: segment, color: '#2563eb', parentId },
+            },
+            { label: 'folder creation' }
+          );
           parentId = created.folder.id;
           folderCache.set(currentPath, parentId);
         }
@@ -637,7 +757,7 @@ export function UploadProvider({ children }) {
         showToast(err.message || 'Failed to prepare folder upload', 'error');
       }
     },
-    [enqueueItems, notifyComplete, showToast]
+    [apiFetchWithRetry, enqueueItems, notifyComplete, showToast]
   );
 
   const pauseJob = useCallback(
@@ -695,6 +815,7 @@ export function UploadProvider({ children }) {
       cancelledRef.current.add(localId);
       pausedRef.current.delete(localId);
       lastNativeNoticeMapRef.current.delete(localId);
+      taskMetaMapRef.current.delete(localId);
       pendingTasksRef.current = pendingTasksRef.current.filter((t) => t.localId !== localId);
       const target = queueRef.current.find((j) => j.localId === localId);
       if (target?.source === 'native') {
@@ -713,11 +834,71 @@ export function UploadProvider({ children }) {
     []
   );
 
+  const retryJob = useCallback(
+    async (localId) => {
+      const target = queueRef.current.find((j) => j.localId === localId);
+      if (!target) return;
+      if (target.source === 'native') {
+        const ok = await nativeRetryUpload(localId);
+        if (ok) {
+          updateJob(localId, {
+            status: 'uploading',
+            phase: 'Retrying (Native BG)...',
+            error: null,
+            speedBps: 0,
+          });
+        } else {
+          showToast('Please update TeleDrive APK to retry native uploads, or re-pick the file.', 'info');
+        }
+        return;
+      }
+      const meta = taskMetaMapRef.current.get(localId);
+      if (!meta?.file) {
+        showToast('Please re-select this file to resume upload', 'info');
+        return;
+      }
+      cancelledRef.current.delete(localId);
+      pausedRef.current.delete(localId);
+      updateJob(localId, {
+        status: 'uploading',
+        phase: 'Queued for retry...',
+        error: null,
+        speedBps: 0,
+        uploadedBytes: 0,
+        percent: 0,
+      });
+      pendingTasksRef.current = pendingTasksRef.current.filter((t) => t.localId !== localId);
+      pendingTasksRef.current.push({
+        localId,
+        file: meta.file,
+        folderId: meta.folderId,
+      });
+      pumpQueue();
+    },
+    [pumpQueue, showToast, updateJob]
+  );
+
+  const retryAllFailed = useCallback(async () => {
+    const failed = queueRef.current.filter((j) => j.status === 'error');
+    if (failed.length === 0) return;
+    for (const job of failed) {
+      await retryJob(job.localId);
+    }
+  }, [retryJob]);
+
+  const dismissJob = useCallback((localId) => {
+    taskMetaMapRef.current.delete(localId);
+    cancelledRef.current.delete(localId);
+    pausedRef.current.delete(localId);
+    setQueue((prev) => prev.filter((j) => j.localId !== localId));
+  }, []);
+
   const cancelAll = useCallback(async () => {
     const active = queueRef.current.filter((j) => j.status === 'uploading' || j.status === 'paused');
     pendingTasksRef.current = [];
     let hasNative = false;
     for (const j of active) {
+      taskMetaMapRef.current.delete(j.localId);
       if (j.source === 'native') {
         hasNative = true;
         continue;
@@ -739,16 +920,23 @@ export function UploadProvider({ children }) {
   }, []);
 
   const clearCompleted = useCallback(() => {
-    setQueue((prev) => prev.filter((j) => j.status === 'uploading' || j.status === 'paused'));
+    queueRef.current.forEach((j) => {
+      if (j.status === 'done') {
+        taskMetaMapRef.current.delete(j.localId);
+      }
+    });
+    setQueue((prev) => prev.filter((j) => j.status !== 'done'));
   }, []);
 
   const activeCount = queue.filter((j) => j.status === 'uploading' || j.status === 'paused').length;
+  const failedCount = queue.filter((j) => j.status === 'error').length;
 
   return (
     <UploadContext.Provider
       value={{
         queue,
         activeCount,
+        failedCount,
         isModalOpen,
         setIsModalOpen,
         notifPermission,
@@ -757,6 +945,9 @@ export function UploadProvider({ children }) {
         startFolderUpload,
         pauseJob,
         resumeJob,
+        retryJob,
+        retryAllFailed,
+        dismissJob,
         cancelJob,
         cancelAll,
         clearCompleted,

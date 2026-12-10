@@ -10,13 +10,14 @@ import AuthPage from './pages/AuthPage';
 import WorkspacePage from './pages/WorkspacePage';
 import SettingsPage from './pages/SettingsPage';
 import ShareViewPage from './pages/ShareViewPage';
+import { isNativeApp } from './utils/nativeBridge';
 
 function HomeRoute() {
   const { user, loading } = useAuth();
   if (user) {
     return <Navigate to="/drive" replace />;
   }
-  if (loading) {
+  if (loading && isNativeApp()) {
     return (
       <div className="min-h-screen bg-[#060b19] flex items-center justify-center text-slate-300 gap-2">
         <Loader2 className="w-6 h-6 animate-spin text-blue-500" />

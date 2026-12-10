@@ -56,8 +56,8 @@ public class TeleDriveNativePlugin extends Plugin {
     @PluginMethod
     public void getAppVersion(PluginCall call) {
         JSObject ret = new JSObject();
-        ret.put("versionCode", 3);
-        ret.put("versionName", "2.1");
+        ret.put("versionCode", 4);
+        ret.put("versionName", "2.2");
         call.resolve(ret);
     }
 
@@ -159,6 +159,20 @@ public class TeleDriveNativePlugin extends Plugin {
             i.putExtra("jobId", jobId);
         }
         getContext().startService(i);
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void retryNativeUpload(PluginCall call) {
+        Intent i = new Intent(getContext(), UploadForegroundService.class);
+        i.setAction(UploadForegroundService.ACTION_RETRY_UPLOAD);
+        String jobId = call.getString("jobId", "");
+        if (jobId != null && !jobId.isEmpty()) {
+            i.putExtra("jobId", jobId);
+        }
+        startServiceCompat(i);
         JSObject ret = new JSObject();
         ret.put("ok", true);
         call.resolve(ret);

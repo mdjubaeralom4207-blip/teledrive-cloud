@@ -7,6 +7,7 @@ const { getDb } = require('../db');
 const { invalidateUserCache } = require('../middleware/auth');
 
 const activeClients = new Map(); // userId -> TelegramClient
+const connectingClients = new Map(); // userId -> Promise<TelegramClient|null>
 const pendingAuth = new Map();   // userId -> { client, phoneNumber, phoneCodeHash, createdAt }
 
 // Clean up expired pending auth sessions older than 10 mins
@@ -172,24 +173,35 @@ async function getClientForUser(userId) {
     if (cached.connected) return cached;
   }
 
-  const db = getDb();
-  const res = await db.execute({
-    sql: 'SELECT tg_session_enc FROM users WHERE id = ?',
-    args: [userId],
-  });
-  const encSession = res.rows[0]?.tg_session_enc;
-  if (!encSession) return null;
-
-  try {
-    const sessionStr = decryptString(encSession);
-    if (!sessionStr) return null;
-    const client = await createClient(sessionStr);
-    activeClients.set(userId, client);
-    return client;
-  } catch (err) {
-    console.error('[Telegram] Failed to restore session for user', userId, err.message);
-    return null;
+  if (connectingClients.has(userId)) {
+    return connectingClients.get(userId);
   }
+
+  const connectPromise = (async () => {
+    const db = getDb();
+    const res = await db.execute({
+      sql: 'SELECT tg_session_enc FROM users WHERE id = ?',
+      args: [userId],
+    });
+    const encSession = res.rows[0]?.tg_session_enc;
+    if (!encSession) return null;
+
+    try {
+      const sessionStr = decryptString(encSession);
+      if (!sessionStr) return null;
+      const client = await createClient(sessionStr);
+      activeClients.set(userId, client);
+      return client;
+    } catch (err) {
+      console.error('[Telegram] Failed to restore session for user', userId, err.message);
+      return null;
+    }
+  })().finally(() => {
+    connectingClients.delete(userId);
+  });
+
+  connectingClients.set(userId, connectPromise);
+  return connectPromise;
 }
 
 async function disconnectUser(userId) {
@@ -254,7 +266,7 @@ async function resolveEntityWithFallback(client, chatId, channelUsername = null)
   }
 
   // Populate GramJS entity cache via getDialogs (essential after server restarts)
-  const dialogs = await client.getDialogs({ limit: 150 });
+  const dialogs = await client.getDialogs({ limit: 400 });
   const targetClean = stripped.toLowerCase();
   for (const d of dialogs) {
     const ent = d.entity;

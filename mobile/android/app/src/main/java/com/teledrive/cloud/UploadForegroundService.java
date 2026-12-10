@@ -25,6 +25,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -61,11 +62,13 @@ public class UploadForegroundService extends Service {
     public static final String ACTION_PAUSE_UPLOAD = "com.teledrive.cloud.PAUSE_UPLOAD";
     public static final String ACTION_RESUME_UPLOAD = "com.teledrive.cloud.RESUME_UPLOAD";
     public static final String ACTION_CANCEL_UPLOAD = "com.teledrive.cloud.CANCEL_UPLOAD";
+    public static final String ACTION_RETRY_UPLOAD = "com.teledrive.cloud.RETRY_UPLOAD";
 
     private static final int NOTIF_ID_SUMMARY = 1001;
-    private static final int CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB aligned to Telegram MTProto
+    private static final int CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB (4 * 512 KB aligned to Telegram MTProto)
 
     private static final ConcurrentHashMap<String, JSONObject> activeNativeJobs = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, RetrySpec> retryableNativeJobs = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, JSONObject> activeWebJobs = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Integer> jobNotifIds = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Long> recentUriUploads = new ConcurrentHashMap<>();
@@ -117,11 +120,44 @@ public class UploadForegroundService extends Service {
     private static class CancelledUploadException extends Exception {
     }
 
+    private static class SessionExpiredException extends Exception {
+        SessionExpiredException(String msg) {
+            super(msg);
+        }
+    }
+
+    private static class HttpStatusException extends Exception {
+        final int statusCode;
+
+        HttpStatusException(int statusCode, String message) {
+            super(message);
+            this.statusCode = statusCode;
+        }
+    }
+
+    private static class RetrySpec {
+        final Uri uri;
+        final String folderId;
+        final String cookies;
+        final String baseUrl;
+        final MetaInfo meta;
+        final String displayPath;
+
+        RetrySpec(Uri uri, String folderId, String cookies, String baseUrl, MetaInfo meta, String displayPath) {
+            this.uri = uri;
+            this.folderId = folderId;
+            this.cookies = cookies;
+            this.baseUrl = baseUrl;
+            this.meta = meta;
+            this.displayPath = displayPath;
+        }
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
         notifManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        executor = Executors.newFixedThreadPool(2);
+        executor = Executors.newFixedThreadPool(1);
         scanExecutor = Executors.newSingleThreadExecutor();
         createNotificationChannels();
     }
@@ -548,6 +584,7 @@ public class UploadForegroundService extends Service {
             if (targetJobId != null && !targetJobId.isEmpty()) {
                 pausedJobIds.remove(targetJobId);
                 cancelledJobIds.add(targetJobId);
+                retryableNativeJobs.remove(targetJobId);
                 synchronized (pauseLock) {
                     pauseLock.notifyAll();
                 }
@@ -574,6 +611,7 @@ public class UploadForegroundService extends Service {
             } else {
                 globalCancelRequested = true;
                 pausedJobIds.clear();
+                retryableNativeJobs.clear();
                 synchronized (pauseLock) {
                     pauseLock.notifyAll();
                 }
@@ -600,6 +638,71 @@ public class UploadForegroundService extends Service {
                     }
                 }
                 syncForegroundState(false);
+            }
+        } else if (ACTION_RETRY_UPLOAD.equals(action)) {
+            String targetJobId = intent.getStringExtra("jobId");
+            ArrayList<Map.Entry<String, RetrySpec>> toRetry = new ArrayList<>();
+            if (targetJobId != null && !targetJobId.isEmpty()) {
+                RetrySpec spec = retryableNativeJobs.remove(targetJobId);
+                if (spec != null) {
+                    toRetry.add(new java.util.AbstractMap.SimpleEntry<>(targetJobId, spec));
+                }
+            } else {
+                for (String key : new ArrayList<>(retryableNativeJobs.keySet())) {
+                    RetrySpec spec = retryableNativeJobs.remove(key);
+                    if (spec != null) {
+                        toRetry.add(new java.util.AbstractMap.SimpleEntry<>(key, spec));
+                    }
+                }
+            }
+
+            if (toRetry.isEmpty()) {
+                syncForegroundState(false);
+                return START_NOT_STICKY;
+            }
+
+            globalCancelRequested = false;
+            pendingNativeJobs.addAndGet(toRetry.size());
+            for (Map.Entry<String, RetrySpec> entry : toRetry) {
+                String jid = entry.getKey();
+                RetrySpec spec = entry.getValue();
+                cancelledJobIds.remove(jid);
+                pausedJobIds.remove(jid);
+                updateNativeJobState(
+                        jid,
+                        spec.meta.name,
+                        spec.displayPath,
+                        spec.meta.size,
+                        0,
+                        0,
+                        0,
+                        "queued",
+                        spec.folderId,
+                        null
+                );
+            }
+            syncForegroundState(true);
+
+            for (Map.Entry<String, RetrySpec> entry : toRetry) {
+                final String jid = entry.getKey();
+                final RetrySpec spec = entry.getValue();
+                executor.submit(() -> {
+                    try {
+                        uploadUriInBackground(
+                                jid,
+                                spec.uri,
+                                spec.folderId,
+                                spec.cookies,
+                                spec.baseUrl,
+                                spec.meta,
+                                spec.displayPath,
+                                false
+                        );
+                    } finally {
+                        pendingNativeJobs.decrementAndGet();
+                        syncForegroundState(false);
+                    }
+                });
             }
         } else if (ACTION_NATIVE_UPLOAD.equals(action)) {
             ArrayList<Uri> uris = intent.getParcelableArrayListExtra("uris");
@@ -903,7 +1006,7 @@ public class UploadForegroundService extends Service {
         if (parentId != null && !parentId.isEmpty()) {
             body.put("parentId", parentId);
         }
-        JSONObject res = postJson(baseUrl + "/api/folders", body.toString(), cookies);
+        JSONObject res = postJsonWithRetry(baseUrl + "/api/folders", body.toString(), cookies);
         return res.getJSONObject("folder").getString("id");
     }
 
@@ -1043,121 +1146,135 @@ public class UploadForegroundService extends Service {
         }
 
         try {
-            waitIfPausedOrThrowCancelled(jobId, fileName, safeDisplayPath, fileSize, 0, 0, "Waiting...", folderId);
-            updateNativeJobState(jobId, fileName, safeDisplayPath, fileSize, 0, 0, 0, "uploading", folderId, null);
+            for (int sessionAttempt = 0; sessionAttempt <= 1; sessionAttempt++) {
+                try {
+                    waitIfPausedOrThrowCancelled(jobId, fileName, safeDisplayPath, fileSize, 0, 0, "Waiting...", folderId);
+                    updateNativeJobState(jobId, fileName, safeDisplayPath, fileSize, 0, 0, 0, "uploading", folderId, null);
 
-            int totalChunks = Math.max(1, (int) Math.ceil((double) fileSize / CHUNK_SIZE));
-            String fingerprint = fileName + ":" + fileSize + ":native:" + (folderId != null ? folderId : "root");
+                    int totalChunks = Math.max(1, (int) Math.ceil((double) fileSize / CHUNK_SIZE));
+                    String fingerprint = fileName + ":" + fileSize + ":native:" + (folderId != null ? folderId : "root");
 
-            JSONObject initBody = new JSONObject();
-            if (folderId != null && !folderId.isEmpty()) {
-                initBody.put("folderId", folderId);
-            }
-            initBody.put("name", fileName);
-            initBody.put("size", fileSize);
-            initBody.put("mimeType", mimeType);
-            initBody.put("totalChunks", totalChunks);
-            initBody.put("chunkSize", CHUNK_SIZE);
-            initBody.put("fingerprint", fingerprint);
-
-            JSONObject initRes = postJson(baseUrl + "/api/files/upload/init", initBody.toString(), cookies);
-            String uploadId = initRes.getString("uploadId");
-
-            Set<Integer> doneChunks = new HashSet<>();
-            JSONArray uploadedArr = initRes.optJSONArray("uploadedChunks");
-            if (uploadedArr != null) {
-                for (int i = 0; i < uploadedArr.length(); i++) {
-                    doneChunks.add(uploadedArr.getInt(i));
-                }
-            }
-
-            byte[] buffer = new byte[CHUNK_SIZE];
-            long uploadedBytes = 0;
-            long startTime = System.currentTimeMillis();
-
-            try (InputStream is = cr.openInputStream(uri)) {
-                if (is == null) throw new Exception("Unable to open file stream");
-
-                for (int chunkIdx = 0; chunkIdx < totalChunks; chunkIdx++) {
-                    int readTotal = 0;
-                    while (readTotal < CHUNK_SIZE) {
-                        int r = is.read(buffer, readTotal, CHUNK_SIZE - readTotal);
-                        if (r == -1) break;
-                        readTotal += r;
+                    JSONObject initBody = new JSONObject();
+                    if (folderId != null && !folderId.isEmpty()) {
+                        initBody.put("folderId", folderId);
                     }
-                    if (readTotal == 0 && chunkIdx > 0) break;
+                    initBody.put("name", fileName);
+                    initBody.put("size", fileSize);
+                    initBody.put("mimeType", mimeType);
+                    initBody.put("totalChunks", totalChunks);
+                    initBody.put("chunkSize", CHUNK_SIZE);
+                    initBody.put("fingerprint", fingerprint);
 
-                    if (doneChunks.contains(chunkIdx)) {
-                        uploadedBytes += readTotal;
+                    JSONObject initRes = postJsonWithRetry(baseUrl + "/api/files/upload/init", initBody.toString(), cookies);
+                    String uploadId = initRes.getString("uploadId");
+
+                    Set<Integer> doneChunks = new HashSet<>();
+                    JSONArray uploadedArr = initRes.optJSONArray("uploadedChunks");
+                    if (uploadedArr != null) {
+                        for (int i = 0; i < uploadedArr.length(); i++) {
+                            doneChunks.add(uploadedArr.getInt(i));
+                        }
+                    }
+
+                    byte[] buffer = new byte[CHUNK_SIZE];
+                    long uploadedBytes = 0;
+                    long startTime = System.currentTimeMillis();
+
+                    try (InputStream is = cr.openInputStream(uri)) {
+                        if (is == null) throw new Exception("Unable to open file stream");
+
+                        for (int chunkIdx = 0; chunkIdx < totalChunks; chunkIdx++) {
+                            int readTotal = 0;
+                            while (readTotal < CHUNK_SIZE) {
+                                int r = is.read(buffer, readTotal, CHUNK_SIZE - readTotal);
+                                if (r == -1) break;
+                                readTotal += r;
+                            }
+                            if (readTotal == 0 && chunkIdx > 0) break;
+
+                            if (doneChunks.contains(chunkIdx)) {
+                                uploadedBytes += readTotal;
+                                continue;
+                            }
+
+                            int curPct = fileSize > 0 ? Math.min(99, (int) ((uploadedBytes * 100) / fileSize)) : 0;
+                            String curStatus = String.format(
+                                    Locale.US,
+                                    "%d%% • %.1f / %.1f MB",
+                                    curPct,
+                                    uploadedBytes / (1024.0 * 1024.0),
+                                    fileSize / (1024.0 * 1024.0)
+                            );
+                            waitIfPausedOrThrowCancelled(jobId, fileName, safeDisplayPath, fileSize, uploadedBytes, curPct, curStatus, folderId);
+
+                            postChunkWithRetry(
+                                    baseUrl + "/api/files/upload/" + uploadId + "/chunk?index=" + chunkIdx,
+                                    buffer,
+                                    readTotal,
+                                    cookies
+                            );
+
+                            uploadedBytes += readTotal;
+                            int pct = fileSize > 0 ? Math.min(99, (int) ((uploadedBytes * 100) / fileSize)) : 100;
+                            double elapsedSec = Math.max(0.25, (System.currentTimeMillis() - startTime) / 1000.0);
+                            double speedMb = (uploadedBytes / (1024.0 * 1024.0)) / elapsedSec;
+                            long speedBps = (long) (uploadedBytes / elapsedSec);
+
+                            String statusText = String.format(
+                                    Locale.US,
+                                    "%d%% • %.1f / %.1f MB (%.1f MB/s)",
+                                    pct,
+                                    uploadedBytes / (1024.0 * 1024.0),
+                                    fileSize / (1024.0 * 1024.0),
+                                    speedMb
+                            );
+                            int nid = getOrCreateNotifId(jobId);
+                            updateNativeJobState(jobId, fileName, safeDisplayPath, fileSize, uploadedBytes, pct, speedBps, "uploading", folderId, null);
+                            notifManager.notify(
+                                    nid,
+                                    buildJobNotification(jobId, nid, "Uploading " + fileName, statusText, pct, false, pausedJobIds.contains(jobId))
+                            );
+                        }
+                    }
+
+                    if (globalCancelRequested || cancelledJobIds.contains(jobId)) {
+                        throw new CancelledUploadException();
+                    }
+
+                    int nidFinal = getOrCreateNotifId(jobId);
+                    notifManager.notify(
+                            nidFinal,
+                            buildJobNotification(jobId, nidFinal, "Finalizing " + fileName, "Saving to Telegram Cloud...", 100, true, false)
+                    );
+                    postJsonWithRetry(baseUrl + "/api/files/upload/" + uploadId + "/complete", "{}", cookies);
+
+                    retryableNativeJobs.remove(jobId);
+                    updateNativeJobState(jobId, fileName, safeDisplayPath, fileSize, fileSize, 100, 0, "done", folderId, null);
+                    if (!suppressDoneAlert) {
+                        postAlertNotification("Upload Complete ✓", fileName + " saved to TeleDrive Cloud");
+                    }
+                    Intent broadcast = new Intent(ACTION_BROADCAST_DONE);
+                    broadcast.setPackage(getPackageName());
+                    sendBroadcast(broadcast);
+                    return true;
+                } catch (SessionExpiredException see) {
+                    if (sessionAttempt < 1 && !globalCancelRequested && !cancelledJobIds.contains(jobId)) {
+                        Thread.sleep(2500L);
                         continue;
                     }
-
-                    int curPct = fileSize > 0 ? Math.min(99, (int) ((uploadedBytes * 100) / fileSize)) : 0;
-                    String curStatus = String.format(
-                            Locale.US,
-                            "%d%% • %.1f / %.1f MB",
-                            curPct,
-                            uploadedBytes / (1024.0 * 1024.0),
-                            fileSize / (1024.0 * 1024.0)
-                    );
-                    waitIfPausedOrThrowCancelled(jobId, fileName, safeDisplayPath, fileSize, uploadedBytes, curPct, curStatus, folderId);
-
-                    postChunkWithRetry(
-                            baseUrl + "/api/files/upload/" + uploadId + "/chunk?index=" + chunkIdx,
-                            buffer,
-                            readTotal,
-                            cookies
-                    );
-
-                    uploadedBytes += readTotal;
-                    int pct = fileSize > 0 ? Math.min(99, (int) ((uploadedBytes * 100) / fileSize)) : 100;
-                    double elapsedSec = Math.max(0.25, (System.currentTimeMillis() - startTime) / 1000.0);
-                    double speedMb = (uploadedBytes / (1024.0 * 1024.0)) / elapsedSec;
-                    long speedBps = (long) (uploadedBytes / elapsedSec);
-
-                    String statusText = String.format(
-                            Locale.US,
-                            "%d%% • %.1f / %.1f MB (%.1f MB/s)",
-                            pct,
-                            uploadedBytes / (1024.0 * 1024.0),
-                            fileSize / (1024.0 * 1024.0),
-                            speedMb
-                    );
-                    int nid = getOrCreateNotifId(jobId);
-                    updateNativeJobState(jobId, fileName, safeDisplayPath, fileSize, uploadedBytes, pct, speedBps, "uploading", folderId, null);
-                    notifManager.notify(
-                            nid,
-                            buildJobNotification(jobId, nid, "Uploading " + fileName, statusText, pct, false, pausedJobIds.contains(jobId))
-                    );
+                    throw see;
                 }
             }
-
-            if (globalCancelRequested || cancelledJobIds.contains(jobId)) {
-                throw new CancelledUploadException();
-            }
-
-            int nidFinal = getOrCreateNotifId(jobId);
-            notifManager.notify(
-                    nidFinal,
-                    buildJobNotification(jobId, nidFinal, "Finalizing " + fileName, "Saving to Telegram Cloud...", 100, true, false)
-            );
-            postJson(baseUrl + "/api/files/upload/" + uploadId + "/complete", "{}", cookies);
-
-            updateNativeJobState(jobId, fileName, safeDisplayPath, fileSize, fileSize, 100, 0, "done", folderId, null);
-            if (!suppressDoneAlert) {
-                postAlertNotification("Upload Complete ✓", fileName + " saved to TeleDrive Cloud");
-            }
-            Intent broadcast = new Intent(ACTION_BROADCAST_DONE);
-            broadcast.setPackage(getPackageName());
-            sendBroadcast(broadcast);
-            return true;
+            return false;
         } catch (CancelledUploadException ce) {
+            retryableNativeJobs.remove(jobId);
             updateNativeJobState(jobId, fileName, safeDisplayPath, fileSize, 0, 0, 0, "cancelled", folderId, "Cancelled");
             if (!suppressDoneAlert) {
                 postAlertNotification("Upload Cancelled", fileName + " upload cancelled");
             }
             return false;
         } catch (Exception e) {
+            retryableNativeJobs.put(jobId, new RetrySpec(uri, folderId, cookies, baseUrl, meta, safeDisplayPath));
             updateNativeJobState(jobId, fileName, safeDisplayPath, fileSize, 0, 0, 0, "error", folderId, e.getMessage());
             postAlertNotification("Upload Failed", fileName + ": " + (e.getMessage() != null ? e.getMessage() : "Error"));
             return false;
@@ -1185,14 +1302,50 @@ public class UploadForegroundService extends Service {
                 }
 
                 int code = conn.getResponseCode();
-                conn.disconnect();
                 if (code >= 200 && code < 300) {
+                    conn.disconnect();
                     return;
                 }
-                throw new Exception("HTTP " + code);
+                StringBuilder errBody = new StringBuilder();
+                InputStream errStream = conn.getErrorStream();
+                if (errStream != null) {
+                    try (BufferedReader br = new BufferedReader(new InputStreamReader(errStream, StandardCharsets.UTF_8))) {
+                        String line;
+                        while ((line = br.readLine()) != null) errBody.append(line);
+                    }
+                }
+                conn.disconnect();
+                String rawErr = errBody.toString();
+                if (code == 400 && (rawErr.contains("SESSION_EXPIRED") || rawErr.contains("Upload session not found"))) {
+                    throw new SessionExpiredException("Upload session not found");
+                }
+                throw new HttpStatusException(code, "HTTP " + code);
+            } catch (SessionExpiredException see) {
+                throw see;
             } catch (Exception e) {
-                if (attempt >= 4) throw e;
-                Thread.sleep(1000L * attempt);
+                boolean retryable = !(e instanceof HttpStatusException)
+                        || ((HttpStatusException) e).statusCode == 408
+                        || ((HttpStatusException) e).statusCode == 429
+                        || ((HttpStatusException) e).statusCode >= 500;
+                if (!retryable || attempt >= 7) throw e;
+                Thread.sleep(Math.min(12000L, 2000L * attempt));
+            }
+        }
+    }
+
+    private JSONObject postJsonWithRetry(String urlStr, String jsonBody, String cookies) throws Exception {
+        int attempt = 0;
+        while (true) {
+            attempt++;
+            try {
+                return postJson(urlStr, jsonBody, cookies);
+            } catch (HttpStatusException hse) {
+                boolean retryable = hse.statusCode == 408 || hse.statusCode == 429 || hse.statusCode >= 500;
+                if (!retryable || attempt >= 6) throw hse;
+                Thread.sleep(Math.min(12000L, 2000L * attempt));
+            } catch (IOException ioe) {
+                if (attempt >= 6) throw ioe;
+                Thread.sleep(Math.min(12000L, 2000L * attempt));
             }
         }
     }
@@ -1230,7 +1383,7 @@ public class UploadForegroundService extends Service {
                 errMsg = new JSONObject(sb.toString()).optString("error", errMsg);
             } catch (Exception ignored) {
             }
-            throw new Exception(errMsg);
+            throw new HttpStatusException(code, errMsg);
         }
         return new JSONObject(sb.toString());
     }

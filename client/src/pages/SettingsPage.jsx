@@ -40,6 +40,10 @@ export default function SettingsPage() {
   const [totpSecret, setTotpSecret] = useState('');
   const [totpUri, setTotpUri] = useState('');
   const [totpCode, setTotpCode] = useState('');
+  const [disable2faMode, setDisable2faMode] = useState(false);
+  const [disable2faPassword, setDisable2faPassword] = useState('');
+
+  const isDemo = user?.email?.toLowerCase() === 'demo@teledrive.cloud';
 
   // Telegram MTProto Auth State (Matches Video 09:35-10:45)
   const [tgStep, setTgStep] = useState('phone'); // phone | code | 2fa
@@ -153,10 +157,17 @@ export default function SettingsPage() {
     }
   };
 
-  const handleDisable2FA = async () => {
+  const handleDisable2FA = async (e) => {
+    e?.preventDefault?.();
+    if (!disable2faPassword) return;
     try {
-      await apiFetch('/account/2fa/disable', { method: 'POST' });
+      await apiFetch('/account/2fa/disable', {
+        method: 'POST',
+        body: { currentPassword: disable2faPassword },
+      });
       await refreshUser();
+      setDisable2faMode(false);
+      setDisable2faPassword('');
       showToast('2FA disabled', 'info');
     } catch (err) {
       showToast(err.message, 'error');
@@ -307,6 +318,17 @@ export default function SettingsPage() {
           </div>
         </div>
 
+        {isDemo && (
+          <div className="p-3.5 rounded-xl bg-amber-950/35 border border-amber-500/35 text-xs text-amber-200 flex items-start gap-2.5">
+            <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <span>
+              You are viewing the shared <strong>Interactive Demo</strong> account. Profile, password,
+              2FA, and Telegram connection changes are disabled for security. Create a free account for
+              full control!
+            </span>
+          </div>
+        )}
+
         {/* Horizontal Tabs */}
         <div className="flex items-center gap-2 overflow-x-auto no-scrollbar border-b border-slate-800 pb-3">
           {[
@@ -357,20 +379,22 @@ export default function SettingsPage() {
               </div>
               <div>
                 <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                  Email / Email Address
+                  Email Address
                 </label>
                 <input
                   type="email"
-                  required
+                  readOnly
                   value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white focus:outline-none focus:border-blue-500"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-900/50 border border-slate-800 text-sm text-slate-400 cursor-not-allowed focus:outline-none"
                 />
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Verified account email (locked for account &amp; share security)
+                </p>
               </div>
 
               <button
                 type="submit"
-                disabled={savingProfile}
+                disabled={savingProfile || isDemo}
                 className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold transition disabled:opacity-60"
               >
                 {savingProfile ? 'Saving...' : 'Save Profile'}
@@ -432,12 +456,51 @@ export default function SettingsPage() {
               </div>
 
               {user?.totpEnabled ? (
-                <button
-                  onClick={handleDisable2FA}
-                  className="px-4 py-2 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-400 text-xs font-semibold hover:bg-rose-500/25"
-                >
-                  Disable 2FA
-                </button>
+                disable2faMode ? (
+                  <form onSubmit={handleDisable2FA} className="space-y-3">
+                    <p className="text-xs text-slate-400">
+                      Enter your account password to confirm disabling 2FA:
+                    </p>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="password"
+                        required
+                        value={disable2faPassword}
+                        onChange={(e) => setDisable2faPassword(e.target.value)}
+                        placeholder="Current Account Password"
+                        className="flex-1 px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-sm text-white focus:outline-none focus:border-rose-500"
+                      />
+                      <div className="flex gap-2">
+                        <button
+                          type="submit"
+                          disabled={isDemo}
+                          className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold disabled:opacity-60"
+                        >
+                          Confirm Disable
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDisable2faMode(false);
+                            setDisable2faPassword('');
+                          }}
+                          className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={isDemo}
+                    onClick={() => setDisable2faMode(true)}
+                    className="px-4 py-2 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-400 text-xs font-semibold hover:bg-rose-500/25 disabled:opacity-50"
+                  >
+                    Disable 2FA
+                  </button>
+                )
               ) : totpSecret ? (
                 <form onSubmit={handleEnable2FA} className="space-y-3">
                   <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 text-xs space-y-1">

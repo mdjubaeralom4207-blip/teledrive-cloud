@@ -1,14 +1,52 @@
 const express = require('express');
-const fs = require('fs');
-const path = require('path');
+const crypto = require('crypto');
 const { v4: uuidv4 } = require('uuid');
+const { NODE_ENV } = require('../config');
 const { getDb, seedStarterFolders } = require('../db');
 const { hashPassword, verifyPassword, generateToken, verifyTotp } = require('../crypto');
-const { sendVerificationEmail } = require('../email');
-const { signUserToken, setAuthCookie, clearAuthCookie, requireAuth } = require('../middleware/auth');
+const { sendVerificationEmail, sendPasswordResetEmail } = require('../email');
+const {
+  signUserToken,
+  setAuthCookie,
+  clearAuthCookie,
+  invalidateUserCache,
+  requireAuth,
+} = require('../middleware/auth');
+const { createRateLimiter } = require('../middleware/rateLimit');
+const { ensureDemoFilesForUser } = require('../demoFiles');
 
 const router = express.Router();
 const resendCooldowns = new Map(); // email -> timestamp
+const resetCooldowns = new Map(); // email -> timestamp
+
+const loginLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 15,
+  keyPrefix: 'auth-login',
+  message: 'Too many sign-in attempts. Please try again in 15 minutes.',
+});
+const registerLimiter = createRateLimiter({
+  windowMs: 60 * 60 * 1000,
+  max: 10,
+  keyPrefix: 'auth-register',
+  message: 'Too many registration attempts. Please try again later.',
+});
+const resetLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 8,
+  keyPrefix: 'auth-reset',
+  message: 'Too many password reset requests. Please try again later.',
+});
+const verifyMgmtLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  keyPrefix: 'auth-verify-mgmt',
+  message: 'Too many verification requests. Please try again later.',
+});
+
+function hashResetToken(rawToken) {
+  return crypto.createHash('sha256').update(String(rawToken || '')).digest('hex');
+}
 
 function getRequestOrigin(req) {
   const proto = req.headers['x-forwarded-proto'] || req.protocol || 'http';
@@ -44,7 +82,7 @@ function sanitizeUser(u) {
   };
 }
 
-router.post('/register', async (req, res) => {
+router.post('/register', registerLimiter, async (req, res) => {
   try {
     const fullName = String(req.body.fullName || '').trim();
     const email = String(req.body.email || '').trim().toLowerCase();
@@ -100,7 +138,7 @@ router.post('/register', async (req, res) => {
       email,
       emailSent: emailResult.sent,
       emailError: emailResult.sent ? null : emailResult.reason,
-      fallbackVerifyUrl: emailResult.sent ? null : emailResult.verifyUrl,
+      fallbackVerifyUrl: NODE_ENV !== 'production' && !emailResult.sent ? emailResult.verifyUrl : null,
     });
   } catch (err) {
     console.error('[Auth] Register error:', err);
@@ -145,7 +183,7 @@ router.get('/verify-email', async (req, res) => {
   }
 });
 
-router.post('/resend-verification', async (req, res) => {
+router.post('/resend-verification', verifyMgmtLimiter, async (req, res) => {
   try {
     const email = String(req.body.email || '').trim().toLowerCase();
     if (!email) return res.status(400).json({ error: 'Email is required' });
@@ -184,7 +222,7 @@ router.post('/resend-verification', async (req, res) => {
     res.json({
       ok: true,
       emailSent: emailResult.sent,
-      fallbackVerifyUrl: emailResult.sent ? null : emailResult.verifyUrl,
+      fallbackVerifyUrl: NODE_ENV !== 'production' && !emailResult.sent ? emailResult.verifyUrl : null,
     });
   } catch (err) {
     console.error('[Auth] Resend error:', err);
@@ -192,12 +230,16 @@ router.post('/resend-verification', async (req, res) => {
   }
 });
 
-router.post('/change-pending-email', async (req, res) => {
+router.post('/change-pending-email', verifyMgmtLimiter, async (req, res) => {
   try {
     const oldEmail = String(req.body.oldEmail || '').trim().toLowerCase();
     const newEmail = String(req.body.newEmail || '').trim().toLowerCase();
+    const password = String(req.body.password || '');
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(newEmail)) {
       return res.status(400).json({ error: 'Please enter a valid new email address' });
+    }
+    if (!password) {
+      return res.status(401).json({ error: 'Current account password is required to change email' });
     }
 
     const db = getDb();
@@ -211,8 +253,8 @@ router.post('/change-pending-email', async (req, res) => {
       args: [oldEmail],
     });
     const user = userRes.rows[0];
-    if (!user) {
-      return res.status(404).json({ error: 'Pending unverified account not found' });
+    if (!user || !(await verifyPassword(password, user.password_hash))) {
+      return res.status(401).json({ error: 'Invalid credentials or pending account not found' });
     }
 
     const verifyToken = generateToken(24);
@@ -235,7 +277,7 @@ router.post('/change-pending-email', async (req, res) => {
       ok: true,
       email: newEmail,
       emailSent: emailResult.sent,
-      fallbackVerifyUrl: emailResult.sent ? null : emailResult.verifyUrl,
+      fallbackVerifyUrl: NODE_ENV !== 'production' && !emailResult.sent ? emailResult.verifyUrl : null,
     });
   } catch (err) {
     console.error('[Auth] Change pending email error:', err);
@@ -243,7 +285,7 @@ router.post('/change-pending-email', async (req, res) => {
   }
 });
 
-router.post('/login', async (req, res) => {
+router.post('/login', loginLimiter, async (req, res) => {
   try {
     const email = String(req.body.email || '').trim().toLowerCase();
     const password = String(req.body.password || '');
@@ -306,54 +348,11 @@ router.post('/demo', async (req, res) => {
         args: [userId, demoEmail, pwHash, now],
       });
       await seedStarterFolders(userId);
-
-      // Seed a couple of interactive sample files on local disk so preview & share work immediately
-      const demoDir = path.resolve(__dirname, '../../data/uploads');
-      fs.mkdirSync(demoDir, { recursive: true });
-
-      const sampleSvgPath = path.join(demoDir, `demo-architecture-${userId}.svg`);
-      const svgContent = `<svg xmlns="http://www.w3.org/2000/svg" width="960" height="540" viewBox="0 0 960 540">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#060b19"/>
-      <stop offset="100%" stop-color="#1e3a8a"/>
-    </linearGradient>
-  </defs>
-  <rect width="960" height="540" fill="url(#bg)"/>
-  <text x="480" y="230" fill="#ffffff" font-family="system-ui,sans-serif" font-size="42" font-weight="800" text-anchor="middle">TeleDrive Cloud Workspace</text>
-  <text x="480" y="285" fill="#93c5fd" font-family="system-ui,sans-serif" font-size="22" text-anchor="middle">2GB Chunked Uploads • HTTP 206 Streaming • Instant Channel Imports</text>
-</svg>`;
-      fs.writeFileSync(sampleSvgPath, svgContent, 'utf8');
-
-      const sampleTxtPath = path.join(demoDir, `demo-welcome-${userId}.txt`);
-      fs.writeFileSync(
-        sampleTxtPath,
-        'Welcome to TeleDrive Cloud!\n\nConnect your Telegram account in Account Settings -> Telegram Integration to unlock unlimited 2GB MTProto uploads, 4K seekable video streaming, and instant t.me channel link importing.\n',
-        'utf8'
-      );
-
-      await db.execute({
-        sql: `INSERT INTO files (id, user_id, folder_id, name, mime_type, size, duration, storage_type, local_path, is_imported, is_starred, is_trashed, share_token, share_access, created_at)
-              VALUES (?, ?, NULL, 'TeleDrive_Architecture_Preview.svg', 'image/svg+xml', ?, 0, 'local', ?, 0, 1, 0, ?, 'public', ?)`,
-        args: [uuidv4(), userId, Buffer.byteLength(svgContent), sampleSvgPath, generateToken(12), now],
-      });
-
-      await db.execute({
-        sql: `INSERT INTO files (id, user_id, folder_id, name, mime_type, size, duration, storage_type, local_path, is_imported, is_starred, is_trashed, share_token, share_access, created_at)
-              VALUES (?, ?, NULL, 'Getting_Started_Guide.txt', 'text/plain', ?, 0, 'local', ?, 0, 0, 0, ?, 'restricted', ?)`,
-        args: [
-          uuidv4(),
-          userId,
-          fs.statSync(sampleTxtPath).size,
-          sampleTxtPath,
-          generateToken(12),
-          now,
-        ],
-      });
-
       userRes = await db.execute({ sql: 'SELECT * FROM users WHERE id = ?', args: [userId] });
       user = userRes.rows[0];
     }
+
+    await ensureDemoFilesForUser(db, user.id);
 
     const jwtToken = signUserToken(user);
     setAuthCookie(res, jwtToken);
@@ -361,6 +360,99 @@ router.post('/demo', async (req, res) => {
   } catch (err) {
     console.error('[Auth] Demo login error:', err);
     res.status(500).json({ error: 'Failed to launch interactive demo' });
+  }
+});
+
+router.post('/forgot-password', resetLimiter, async (req, res) => {
+  try {
+    const email = String(req.body.email || '').trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ error: 'Please enter a valid email address' });
+    }
+    if (email === 'demo@teledrive.cloud') {
+      return res.status(400).json({ error: 'Demo account password cannot be reset' });
+    }
+
+    const lastSent = resetCooldowns.get(email) || 0;
+    const elapsedSec = Math.floor((Date.now() - lastSent) / 1000);
+    if (elapsedSec < 60) {
+      return res.status(429).json({
+        error: `Please wait ${60 - elapsedSec}s before requesting another reset link`,
+        retryAfter: 60 - elapsedSec,
+      });
+    }
+    resetCooldowns.set(email, Date.now());
+
+    const db = getDb();
+    const userRes = await db.execute({
+      sql: 'SELECT id, full_name, email, email_verified FROM users WHERE email = ?',
+      args: [email],
+    });
+    const user = userRes.rows[0];
+
+    if (user && user.email_verified) {
+      const rawToken = generateToken(24);
+      const tokenHash = hashResetToken(rawToken);
+      const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+
+      await db.execute({
+        sql: 'UPDATE users SET reset_token_hash = ?, reset_expires_at = ? WHERE id = ?',
+        args: [tokenHash, expiresAt, user.id],
+      });
+
+      await sendPasswordResetEmail({
+        toEmail: user.email,
+        fullName: user.full_name,
+        token: rawToken,
+        origin: getRequestOrigin(req),
+      });
+    }
+
+    res.json({
+      ok: true,
+      message: 'If an account exists for that email, a password reset link has been sent.',
+    });
+  } catch (err) {
+    console.error('[Auth] Forgot password error:', err);
+    res.status(500).json({ error: 'Failed to process password reset request' });
+  }
+});
+
+router.post('/reset-password', resetLimiter, async (req, res) => {
+  try {
+    const token = String(req.body.token || '').trim();
+    const newPassword = String(req.body.newPassword || '');
+    if (!token) {
+      return res.status(400).json({ error: 'Reset token is missing' });
+    }
+    const pwErr = validatePasswordStrength(newPassword);
+    if (pwErr) {
+      return res.status(400).json({ error: pwErr });
+    }
+
+    const db = getDb();
+    const tokenHash = hashResetToken(token);
+    const userRes = await db.execute({
+      sql: 'SELECT id, reset_expires_at FROM users WHERE reset_token_hash = ?',
+      args: [tokenHash],
+    });
+    const user = userRes.rows[0];
+
+    if (!user || !user.reset_expires_at || new Date(user.reset_expires_at) < new Date()) {
+      return res.status(400).json({ error: 'Reset link is invalid or has expired' });
+    }
+
+    const newHash = await hashPassword(newPassword);
+    await db.execute({
+      sql: 'UPDATE users SET password_hash = ?, reset_token_hash = NULL, reset_expires_at = NULL WHERE id = ?',
+      args: [newHash, user.id],
+    });
+    invalidateUserCache(user.id);
+
+    res.json({ ok: true, message: 'Password updated successfully! You can now sign in.' });
+  } catch (err) {
+    console.error('[Auth] Reset password error:', err);
+    res.status(500).json({ error: 'Failed to reset password' });
   }
 });
 

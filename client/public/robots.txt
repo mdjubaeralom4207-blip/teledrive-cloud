@@ -1,0 +1,7 @@
+User-agent: *
+Allow: /
+Disallow: /api/
+Disallow: /drive
+Disallow: /settings
+
+Sitemap: https://teledrive-cloud.onrender.com/sitemap.xml

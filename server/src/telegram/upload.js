@@ -19,7 +19,28 @@ fs.mkdirSync(LOCAL_STORAGE_DIR, { recursive: true });
 const TG_PART_SIZE = 512 * 1024; // 512 KB per MTProto part
 const DEFAULT_HTTP_CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB (8 * 512 KB)
 const LARGE_FILE_THRESHOLD = 10 * 1024 * 1024; // 10 MB
-const MTPROTO_PART_WORKERS = 4;
+const MTPROTO_PART_WORKERS = 2;
+const MAX_CONCURRENT_CHUNKS = 2;
+
+let activeChunkCount = 0;
+const chunkWaitQueue = [];
+
+function acquireChunkSlot() {
+  if (activeChunkCount < MAX_CONCURRENT_CHUNKS) {
+    activeChunkCount += 1;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => chunkWaitQueue.push(resolve));
+}
+
+function releaseChunkSlot() {
+  if (chunkWaitQueue.length > 0) {
+    const next = chunkWaitQueue.shift();
+    next();
+  } else {
+    activeChunkCount = Math.max(0, activeChunkCount - 1);
+  }
+}
 
 const uploadJobs = new Map();
 const fingerprintToUploadId = new Map(); // `${userId}:${fingerprint}` -> uploadId
@@ -189,62 +210,76 @@ async function sendTelegramPartWithRetry(client, requestObj) {
   }
 }
 
-async function appendChunk(uploadId, chunkIndex, buffer) {
+async function appendChunk(uploadId, chunkIndex, buffer, userId = null) {
   const job = uploadJobs.get(uploadId);
-  if (!job) throw new Error('Upload session not found');
+  if (!job) {
+    const err = new Error('Upload session not found');
+    err.code = 'SESSION_EXPIRED';
+    throw err;
+  }
+  if (userId && job.userId !== userId) {
+    const err = new Error('Access denied');
+    err.status = 403;
+    throw err;
+  }
   if (job.status === 'cancelled') throw new Error('Upload was cancelled');
 
   const idx = Number(chunkIndex) || 0;
 
   if (job.mode === 'telegram_direct') {
-    const client = await getClientForUser(job.userId);
-    if (!client) {
-      throw new Error('Telegram connection lost. Reconnect in Account Settings.');
+    await acquireChunkSlot();
+    try {
+      const client = await getClientForUser(job.userId);
+      if (!client) {
+        throw new Error('Telegram connection lost. Reconnect in Account Settings.');
+      }
+
+      const basePartIndex = idx * job.partsPerHttpChunk;
+      const slices = [];
+      for (let offset = 0, subIdx = 0; offset < buffer.length; offset += TG_PART_SIZE, subIdx += 1) {
+        const partBytes = buffer.subarray(offset, Math.min(offset + TG_PART_SIZE, buffer.length));
+        slices.push({
+          filePart: basePartIndex + subIdx,
+          bytes: partBytes,
+        });
+      }
+
+      // Upload 512 KB parts in batches of MTPROTO_PART_WORKERS (2 parallel workers)
+      for (let i = 0; i < slices.length; i += MTPROTO_PART_WORKERS) {
+        if (job.status === 'cancelled') throw new Error('Upload was cancelled');
+        const batch = slices.slice(i, i + MTPROTO_PART_WORKERS);
+        await Promise.all(
+          batch.map(async ({ filePart, bytes }) => {
+            const reqObj = job.isLarge
+              ? new Api.upload.SaveBigFilePart({
+                  fileId: job.fileId,
+                  filePart,
+                  fileTotalParts: job.totalParts,
+                  bytes,
+                })
+              : new Api.upload.SaveFilePart({
+                  fileId: job.fileId,
+                  filePart,
+                  bytes,
+                });
+            await sendTelegramPartWithRetry(client, reqObj);
+            job.uploadedParts.add(filePart);
+          })
+        );
+      }
+
+      job.receivedChunks.add(idx);
+      job.tgProgress = Math.min(99, Math.round((job.uploadedParts.size / job.totalParts) * 100));
+
+      return {
+        uploadId,
+        receivedChunks: job.receivedChunks.size,
+        totalChunks: job.totalChunks,
+        tgProgress: job.tgProgress,
+      };
+    } finally {
+      releaseChunkSlot();
     }
-
-    const basePartIndex = idx * job.partsPerHttpChunk;
-    const slices = [];
-    for (let offset = 0, subIdx = 0; offset < buffer.length; offset += TG_PART_SIZE, subIdx += 1) {
-      const partBytes = buffer.subarray(offset, Math.min(offset + TG_PART_SIZE, buffer.length));
-      slices.push({
-        filePart: basePartIndex + subIdx,
-        bytes: partBytes,
-      });
-    }
-
-    // Upload 512 KB parts in batches of MTPROTO_PART_WORKERS (4 parallel workers)
-    for (let i = 0; i < slices.length; i += MTPROTO_PART_WORKERS) {
-      if (job.status === 'cancelled') throw new Error('Upload was cancelled');
-      const batch = slices.slice(i, i + MTPROTO_PART_WORKERS);
-      await Promise.all(
-        batch.map(async ({ filePart, bytes }) => {
-          const reqObj = job.isLarge
-            ? new Api.upload.SaveBigFilePart({
-                fileId: job.fileId,
-                filePart,
-                fileTotalParts: job.totalParts,
-                bytes,
-              })
-            : new Api.upload.SaveFilePart({
-                fileId: job.fileId,
-                filePart,
-                bytes,
-              });
-          await sendTelegramPartWithRetry(client, reqObj);
-          job.uploadedParts.add(filePart);
-        })
-      );
-    }
-
-    job.receivedChunks.add(idx);
-    job.tgProgress = Math.min(99, Math.round((job.uploadedParts.size / job.totalParts) * 100));
-
-    return {
-      uploadId,
-      receivedChunks: job.receivedChunks.size,
-      totalChunks: job.totalChunks,
-      tgProgress: job.tgProgress,
-    };
   }
 
   // Local mode: positional write at exact chunk offset so retries never corrupt file
@@ -265,9 +300,14 @@ async function appendChunk(uploadId, chunkIndex, buffer) {
   };
 }
 
-async function completeUpload(uploadId) {
+async function completeUpload(uploadId, userId = null) {
   const job = uploadJobs.get(uploadId);
   if (!job) throw new Error('Upload session not found');
+  if (userId && job.userId !== userId) {
+    const err = new Error('Access denied');
+    err.status = 403;
+    throw err;
+  }
   if (job.status === 'done') return { uploadId, status: 'done', file: job.file };
 
   job.status = 'finalizing';
@@ -307,13 +347,34 @@ async function completeUpload(uploadId) {
             md5Checksum: '',
           });
 
-      const sentMsg = await client.sendFile(targetEntity, {
-        file: fileHandle,
-        forceDocument: true,
-        mimeType: job.mimeType,
-        attributes: [new Api.DocumentAttributeFilename({ fileName: job.name })],
-        caption: job.name,
-      });
+      let sentMsg = null;
+      let sendAttempt = 0;
+      while (true) {
+        sendAttempt += 1;
+        try {
+          sentMsg = await client.sendFile(targetEntity, {
+            file: fileHandle,
+            forceDocument: true,
+            mimeType: job.mimeType,
+            attributes: [new Api.DocumentAttributeFilename({ fileName: job.name })],
+            caption: job.name,
+          });
+          break;
+        } catch (sendErr) {
+          if (sendErr instanceof FloodWaitError) {
+            await sleep((Number(sendErr.seconds || 1) + 1) * 1000);
+            continue;
+          }
+          if (sendAttempt < 3) {
+            if (!client.connected) {
+              await client.connect().catch(() => {});
+            }
+            await sleep(1500 * sendAttempt);
+            continue;
+          }
+          throw sendErr;
+        }
+      }
 
       const actualSize = Number(sentMsg.media?.document?.size?.toString?.() || job.size);
 
@@ -389,9 +450,10 @@ async function completeUpload(uploadId) {
   }
 }
 
-function getUploadStatus(uploadId) {
+function getUploadStatus(uploadId, userId = null) {
   const job = uploadJobs.get(uploadId);
   if (!job) return null;
+  if (userId && job.userId !== userId) return null;
   return {
     uploadId: job.uploadId,
     status: job.status,
@@ -401,9 +463,14 @@ function getUploadStatus(uploadId) {
   };
 }
 
-async function cancelUpload(uploadId) {
+async function cancelUpload(uploadId, userId = null) {
   const job = uploadJobs.get(uploadId);
   if (!job) return;
+  if (userId && job.userId !== userId) {
+    const err = new Error('Access denied');
+    err.status = 403;
+    throw err;
+  }
   job.status = 'cancelled';
   if (job.fpKey) fingerprintToUploadId.delete(job.fpKey);
   if (job.tempPath) {

@@ -6,18 +6,26 @@ function signUserToken(user) {
   return jwt.sign({ sub: user.id, email: user.email }, JWT_SECRET, { expiresIn: '30d' });
 }
 
+const IS_SECURE_COOKIE =
+  process.env.NODE_ENV === 'production' || Boolean(process.env.APP_URL?.startsWith('https://'));
+
 function setAuthCookie(res, token) {
   res.cookie('td_token', token, {
     httpOnly: true,
     sameSite: 'lax',
-    secure: process.env.NODE_ENV === 'production' && process.env.APP_URL?.startsWith('https://'),
+    secure: IS_SECURE_COOKIE,
     maxAge: 30 * 24 * 60 * 60 * 1000,
     path: '/',
   });
 }
 
 function clearAuthCookie(res) {
-  res.clearCookie('td_token', { path: '/' });
+  res.clearCookie('td_token', {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: IS_SECURE_COOKIE,
+    path: '/',
+  });
 }
 
 function extractToken(req) {
