@@ -16,7 +16,11 @@ import {
 import { apiFetch } from '../../api/client';
 import { useUpload } from '../../context/UploadContext';
 import { useToast } from '../../context/ToastContext';
-import { isNativeApp, nativePickBackgroundUpload } from '../../utils/nativeBridge';
+import {
+  isNativeApp,
+  nativePickBackgroundUpload,
+  nativePickAndUploadFolder,
+} from '../../utils/nativeBridge';
 import { formatBytes } from '../../utils/format';
 
 async function readDroppedEntries(dataTransferItems) {
@@ -268,7 +272,29 @@ export default function UploadModal({ open, onClose, folderId }) {
             </button>
             <button
               type="button"
-              onClick={() => folderInputRef.current?.click()}
+              onClick={async () => {
+                if (isNativeApp()) {
+                  try {
+                    const res = await nativePickAndUploadFolder(folderId || '');
+                    if (res?.unsupported) {
+                      showToast(
+                        'Please install TeleDrive APK v2.1 to upload folders on mobile.',
+                        'info',
+                        5000
+                      );
+                    } else if (res?.started) {
+                      showToast(
+                        `Uploading folder "${res.folderName || 'Selected Folder'}" in background...`,
+                        'success'
+                      );
+                    }
+                  } catch (err) {
+                    showToast(err?.message || 'Failed to pick folder', 'error');
+                  }
+                } else {
+                  folderInputRef.current?.click();
+                }
+              }}
               className="px-4 py-2 rounded-xl bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5 transition"
             >
               <FolderUp className="w-3.5 h-3.5 text-blue-500" />

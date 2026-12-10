@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   X,
   Share2,
@@ -14,6 +14,8 @@ import {
   RotateCcw,
   RotateCw as ForwardIcon,
   Settings,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-react';
 import { formatBytes, formatDuration, getFileKind } from '../../utils/format';
 import { isNativeApp, nativeStartDownload } from '../../utils/nativeBridge';
@@ -50,21 +52,27 @@ function savePosition(fileId, seconds, duration) {
 
 export default function MediaPlayerModal({
   file,
+  files = [],
+  onSelectFile,
   onClose,
   onShare,
   onToggleStar,
   streamUrlOverride,
   downloadUrlOverride,
+  getStreamUrl,
+  getDownloadUrl,
 }) {
   const [buffering, setBuffering] = useState(true);
   const [loadError, setLoadError] = useState(false);
   const [retryKey, setRetryKey] = useState(0);
+  const [dragOffset, setDragOffset] = useState(0);
 
   // Video Pro controls state
   const videoRef = useRef(null);
   const subInputRef = useRef(null);
   const [playbackRate, setPlaybackRate] = useState(1);
   const [subtitleUrl, setSubtitleUrl] = useState(null);
+  const subtitleUrlRef = useRef(null);
   const [subtitleLabel, setSubtitleLabel] = useState('');
   const [resumedFrom, setResumedFrom] = useState(0);
   const [streamChunkMb, setStreamChunkMb] = useState(() => {
@@ -83,11 +91,81 @@ export default function MediaPlayerModal({
   const didResumeRef = useRef(false);
   const pendingSeekRef = useRef(null);
   const lastSaveRef = useRef(0);
+  const swipeRef = useRef({
+    active: false,
+    startX: 0,
+    startY: 0,
+    startTime: 0,
+    lockedHorizontal: false,
+    rejected: false,
+  });
+
+  const currentIndex =
+    Array.isArray(files) && file ? files.findIndex((f) => f.id === file.id) : -1;
+  const canNavigate =
+    typeof onSelectFile === 'function' && currentIndex >= 0 && files.length > 1;
+  const hasPrev = canNavigate && currentIndex > 0;
+  const hasNext = canNavigate && currentIndex < files.length - 1;
+
+  const resolveBaseStream = useCallback(
+    (targetFile) => {
+      if (!targetFile) return '';
+      if (typeof getStreamUrl === 'function') return getStreamUrl(targetFile);
+      if (file && targetFile.id === file.id && streamUrlOverride) return streamUrlOverride;
+      return `/api/stream/${targetFile.id}`;
+    },
+    [file, getStreamUrl, streamUrlOverride]
+  );
+
+  const resolveDownloadUrl = useCallback(
+    (targetFile) => {
+      if (!targetFile) return '';
+      if (typeof getDownloadUrl === 'function') return getDownloadUrl(targetFile);
+      if (file && targetFile.id === file.id && downloadUrlOverride) return downloadUrlOverride;
+      return `/api/download/${targetFile.id}/${encodeURIComponent(targetFile.name)}`;
+    },
+    [file, getDownloadUrl, downloadUrlOverride]
+  );
+
+  const goToIndex = useCallback(
+    (nextIdx) => {
+      if (!canNavigate || nextIdx < 0 || nextIdx >= files.length) return;
+      const v = videoRef.current;
+      if (v && file) {
+        savePosition(file.id, v.currentTime, v.duration || 0);
+      }
+      setDragOffset(0);
+      onSelectFile(files[nextIdx]);
+    },
+    [canNavigate, files, file, onSelectFile]
+  );
+
+  const goPrev = useCallback(() => {
+    if (hasPrev) goToIndex(currentIndex - 1);
+  }, [hasPrev, goToIndex, currentIndex]);
+
+  const goNext = useCallback(() => {
+    if (hasNext) goToIndex(currentIndex + 1);
+  }, [hasNext, goToIndex, currentIndex]);
+
+  useEffect(() => {
+    subtitleUrlRef.current = subtitleUrl;
+  }, [subtitleUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (subtitleUrlRef.current) {
+        URL.revokeObjectURL(subtitleUrlRef.current);
+        subtitleUrlRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setBuffering(true);
     setLoadError(false);
     setRetryKey(0);
+    setDragOffset(0);
     setPlaybackRate(1);
     setResumedFrom(0);
     setNativeResLabel('');
@@ -95,22 +173,67 @@ export default function MediaPlayerModal({
     didResumeRef.current = false;
     pendingSeekRef.current = null;
     lastSaveRef.current = 0;
-    return () => {
-      if (subtitleUrl) URL.revokeObjectURL(subtitleUrl);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    if (subtitleUrlRef.current) {
+      URL.revokeObjectURL(subtitleUrlRef.current);
+      subtitleUrlRef.current = null;
+    }
+    setSubtitleUrl(null);
+    setSubtitleLabel('');
   }, [file?.id]);
 
-  // Keyboard shortcuts for video player
+  // Preload adjacent photos for instant swipe transitions
+  useEffect(() => {
+    if (!canNavigate) return;
+    const neighbors = [files[currentIndex - 1], files[currentIndex + 1]].filter(Boolean);
+    neighbors.forEach((n) => {
+      if (getFileKind(n.mime_type) === 'photo') {
+        const img = new Image();
+        img.src = resolveBaseStream(n);
+      }
+    });
+  }, [canNavigate, currentIndex, files, resolveBaseStream]);
+
+  // Keyboard shortcuts for media player & gallery navigation
   useEffect(() => {
     if (!file) return undefined;
+    const kindForKey = getFileKind(file.mime_type);
     const onKeyDown = (e) => {
       if (e.key === 'Escape') {
         onClose?.();
         return;
       }
+      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
+
+      if ((e.shiftKey && e.key === 'ArrowLeft') || e.key === '[') {
+        if (canNavigate) {
+          e.preventDefault();
+          goPrev();
+        }
+        return;
+      }
+      if ((e.shiftKey && e.key === 'ArrowRight') || e.key === ']') {
+        if (canNavigate) {
+          e.preventDefault();
+          goNext();
+        }
+        return;
+      }
+
+      if (kindForKey !== 'video') {
+        if (e.key === 'ArrowLeft' && canNavigate) {
+          e.preventDefault();
+          goPrev();
+          return;
+        }
+        if (e.key === 'ArrowRight' && canNavigate) {
+          e.preventDefault();
+          goNext();
+          return;
+        }
+      }
+
       const v = videoRef.current;
-      if (!v || ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
+      if (!v) return;
 
       if (e.key === ' ' || e.key.toLowerCase() === 'k') {
         e.preventDefault();
@@ -131,7 +254,7 @@ export default function MediaPlayerModal({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [file, onClose]);
+  }, [file, onClose, canNavigate, goPrev, goNext]);
 
   if (!file) return null;
 
@@ -141,14 +264,81 @@ export default function MediaPlayerModal({
   const isText =
     !isHtml && (file.mime_type?.startsWith('text/') || /\.(txt|md|json|csv|log)$/i.test(file.name));
 
-  const baseStream = streamUrlOverride || `/api/stream/${file.id}`;
+  const baseStream = resolveBaseStream(file);
   const streamParams = [];
   if (kind === 'video') streamParams.push(`chunkMb=${streamChunkMb}`);
   if (retryKey) streamParams.push(`r=${retryKey}`);
   const streamUrl = streamParams.length
     ? `${baseStream}${baseStream.includes('?') ? '&' : '?'}${streamParams.join('&')}`
     : baseStream;
-  const downloadUrl = downloadUrlOverride || `/api/download/${file.id}/${encodeURIComponent(file.name)}`;
+  const downloadUrl = resolveDownloadUrl(file);
+
+  const handleTouchStart = (e) => {
+    if (!canNavigate || e.touches.length !== 1) return;
+    const target = e.target;
+    if (target?.closest?.('button, a, input, select, audio, [data-no-swipe]')) return;
+    const vid = target?.closest?.('video');
+    if (vid) {
+      const rect = vid.getBoundingClientRect();
+      if (e.touches[0].clientY >= rect.bottom - 65) return;
+    }
+    swipeRef.current = {
+      active: true,
+      startX: e.touches[0].clientX,
+      startY: e.touches[0].clientY,
+      startTime: Date.now(),
+      lockedHorizontal: false,
+      rejected: false,
+    };
+  };
+
+  const handleTouchMove = (e) => {
+    const s = swipeRef.current;
+    if (!s.active || s.rejected) return;
+    if (e.touches.length !== 1) {
+      s.rejected = true;
+      setDragOffset(0);
+      return;
+    }
+    const dx = e.touches[0].clientX - s.startX;
+    const dy = e.touches[0].clientY - s.startY;
+    if (!s.lockedHorizontal) {
+      if (Math.abs(dy) > 14 && Math.abs(dy) > Math.abs(dx)) {
+        s.rejected = true;
+        setDragOffset(0);
+        return;
+      }
+      if (Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+        s.lockedHorizontal = true;
+      } else {
+        return;
+      }
+    }
+    const atEdge = (dx > 0 && !hasPrev) || (dx < 0 && !hasNext);
+    const clamped = atEdge ? dx * 0.22 : Math.max(-180, Math.min(180, dx));
+    setDragOffset(clamped);
+  };
+
+  const handleTouchEnd = (e) => {
+    const s = swipeRef.current;
+    if (!s.active) return;
+    const locked = s.lockedHorizontal;
+    const dx =
+      e.changedTouches && e.changedTouches[0]
+        ? e.changedTouches[0].clientX - s.startX
+        : dragOffset;
+    const elapsed = Date.now() - s.startTime;
+    s.active = false;
+    setDragOffset(0);
+    if (!locked) return;
+    const committed = Math.abs(dx) > 60 || (Math.abs(dx) > 35 && elapsed < 260);
+    if (!committed) return;
+    if (dx < 0 && hasNext) {
+      goNext();
+    } else if (dx > 0 && hasPrev) {
+      goPrev();
+    }
+  };
 
   const handleDownloadClick = (e) => {
     if (isNativeApp()) {
@@ -249,6 +439,11 @@ export default function MediaPlayerModal({
           <span className="px-2 py-0.5 rounded bg-blue-600/20 text-blue-400 text-[10px] font-bold uppercase shrink-0">
             {isPdf ? 'PDF' : isHtml ? 'HTML' : kind}
           </span>
+          {canNavigate && (
+            <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px] font-semibold tabular-nums shrink-0">
+              {currentIndex + 1} / {files.length}
+            </span>
+          )}
           {nativeResLabel && (
             <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-bold shrink-0">
               {nativeResLabel}
@@ -296,7 +491,42 @@ export default function MediaPlayerModal({
       </div>
 
       {/* Player Body */}
-      <div className="flex-1 flex flex-col items-center justify-center p-2 sm:p-5 relative overflow-hidden">
+      <div
+        onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
+        onTouchEnd={handleTouchEnd}
+        onTouchCancel={handleTouchEnd}
+        className="flex-1 flex flex-col items-center justify-center p-2 sm:p-5 relative overflow-hidden touch-pan-y select-none"
+      >
+        {canNavigate && hasPrev && (
+          <button
+            type="button"
+            onClick={goPrev}
+            aria-label="Previous file"
+            title="Previous file"
+            className="hidden sm:flex absolute left-4 top-1/2 -translate-y-1/2 z-30 w-11 h-11 rounded-full bg-slate-900/80 hover:bg-slate-800 border border-slate-700/80 text-white items-center justify-center shadow-xl backdrop-blur-md transition"
+          >
+            <ChevronLeft className="w-6 h-6" />
+          </button>
+        )}
+        {canNavigate && hasNext && (
+          <button
+            type="button"
+            onClick={goNext}
+            aria-label="Next file"
+            title="Next file"
+            className="hidden sm:flex absolute right-4 top-1/2 -translate-y-1/2 z-30 w-11 h-11 rounded-full bg-slate-900/80 hover:bg-slate-800 border border-slate-700/80 text-white items-center justify-center shadow-xl backdrop-blur-md transition"
+          >
+            <ChevronRight className="w-6 h-6" />
+          </button>
+        )}
+        <div
+          style={{
+            transform: dragOffset ? `translateX(${dragOffset}px)` : undefined,
+            transition: dragOffset ? 'none' : 'transform 180ms ease-out',
+          }}
+          className="w-full flex flex-col items-center justify-center"
+        >
         {loadError ? (
           renderErrorFallback('Unable to load preview')
         ) : kind === 'video' ? (
@@ -328,7 +558,7 @@ export default function MediaPlayerModal({
 
               <video
                 ref={videoRef}
-                key={`${retryKey}-${streamChunkMb}`}
+                key={`${file.id}-${retryKey}-${streamChunkMb}`}
                 controls
                 autoPlay
                 preload="auto"
@@ -508,7 +738,7 @@ export default function MediaPlayerModal({
           <div className="w-full max-w-md p-6 rounded-2xl bg-slate-900 border border-slate-800 text-center space-y-4">
             <div className="text-sm font-semibold text-white break-all">{file.name}</div>
             <audio
-              key={retryKey}
+              key={`${file.id}-${retryKey}`}
               controls
               autoPlay
               src={streamUrl}
@@ -526,7 +756,7 @@ export default function MediaPlayerModal({
               </div>
             )}
             <img
-              key={retryKey}
+              key={`${file.id}-${retryKey}`}
               src={streamUrl}
               alt={file.name}
               onLoad={() => setBuffering(false)}
@@ -567,7 +797,7 @@ export default function MediaPlayerModal({
               </div>
             </div>
             <iframe
-              key={retryKey}
+              key={`${file.id}-${retryKey}`}
               src={streamUrl}
               title={file.name}
               sandbox={isHtml ? 'allow-same-origin' : undefined}
@@ -590,7 +820,37 @@ export default function MediaPlayerModal({
             </a>
           </div>
         )}
+        </div>
       </div>
+
+      {canNavigate && (
+        <div
+          data-no-swipe="true"
+          className="sm:hidden h-14 px-4 border-t border-slate-800 bg-[#080d1a] flex items-center justify-between gap-3 shrink-0"
+        >
+          <button
+            type="button"
+            onClick={goPrev}
+            disabled={!hasPrev}
+            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-35 text-slate-100 text-xs font-semibold inline-flex items-center gap-1 transition"
+          >
+            <ChevronLeft className="w-4 h-4" />
+            Prev
+          </button>
+          <span className="text-[11px] font-semibold text-slate-400 tabular-nums">
+            {currentIndex + 1} / {files.length} • Swipe
+          </span>
+          <button
+            type="button"
+            onClick={goNext}
+            disabled={!hasNext}
+            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-35 text-slate-100 text-xs font-semibold inline-flex items-center gap-1 transition"
+          >
+            Next
+            <ChevronRight className="w-4 h-4" />
+          </button>
+        </div>
+      )}
     </div>
   );
 }

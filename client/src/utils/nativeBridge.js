@@ -86,6 +86,14 @@ export async function nativePickBackgroundUpload(folderId = '') {
   return plugin.pickAndUploadInBackground({ folderId: folderId || '' });
 }
 
+export async function nativePickAndUploadFolder(folderId = '') {
+  const plugin = getPlugin();
+  if (!plugin || typeof plugin.pickAndUploadFolder !== 'function') {
+    return { unsupported: true, started: false, folderName: '' };
+  }
+  return plugin.pickAndUploadFolder({ folderId: folderId || '' });
+}
+
 export async function nativeGetUploads() {
   const plugin = getPlugin();
   if (!plugin || typeof plugin.getNativeUploads !== 'function') return { jobs: [], paused: false };

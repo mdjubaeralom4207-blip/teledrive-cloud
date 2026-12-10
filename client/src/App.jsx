@@ -11,6 +11,22 @@ import WorkspacePage from './pages/WorkspacePage';
 import SettingsPage from './pages/SettingsPage';
 import ShareViewPage from './pages/ShareViewPage';
 
+function HomeRoute() {
+  const { user, loading } = useAuth();
+  if (user) {
+    return <Navigate to="/drive" replace />;
+  }
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-[#060b19] flex items-center justify-center text-slate-300 gap-2">
+        <Loader2 className="w-6 h-6 animate-spin text-blue-500" />
+        <span className="text-sm">Loading TeleDrive Cloud...</span>
+      </div>
+    );
+  }
+  return <LandingPage />;
+}
+
 function ProtectedRoute({ children }) {
   const { user, loading } = useAuth();
   if (loading) {
@@ -89,7 +105,7 @@ export default function App() {
           <UploadProvider>
             <EmailVerifyHandler>
               <Routes>
-                <Route path="/" element={<LandingPage />} />
+                <Route path="/" element={<HomeRoute />} />
                 <Route path="/auth" element={<AuthPage />} />
                 <Route path="/s/:shareToken" element={<ShareViewPage />} />
                 <Route path="/sf/:shareToken" element={<ShareViewPage isFolder />} />

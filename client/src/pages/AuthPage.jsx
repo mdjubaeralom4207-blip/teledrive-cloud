@@ -36,7 +36,7 @@ function evaluatePassword(pw) {
 export default function AuthPage() {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
-  const { setUser } = useAuth();
+  const { user, loading, setUser } = useAuth();
   const { showToast } = useToast();
 
   const initialMode = searchParams.get('mode') === 'register' ? 'register' : 'login';
@@ -63,6 +63,12 @@ export default function AuthPage() {
   const [error, setError] = useState('');
 
   const strength = useMemo(() => evaluatePassword(password), [password]);
+
+  useEffect(() => {
+    if (user && !loading) {
+      navigate('/drive', { replace: true });
+    }
+  }, [user, loading, navigate]);
 
   useEffect(() => {
     const m = searchParams.get('mode');

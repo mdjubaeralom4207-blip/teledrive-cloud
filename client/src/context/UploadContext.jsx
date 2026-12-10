@@ -87,7 +87,7 @@ export function UploadProvider({ children }) {
     return {
       localId: raw.localId,
       name: raw.name || 'upload.bin',
-      displayPath: raw.name || 'upload.bin',
+      displayPath: raw.displayPath || raw.name || 'upload.bin',
       size: Number(raw.size || 0),
       uploadedBytes: Number(raw.uploadedBytes || 0),
       percent: pct,

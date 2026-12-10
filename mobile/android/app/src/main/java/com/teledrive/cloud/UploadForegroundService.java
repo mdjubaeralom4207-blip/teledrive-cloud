@@ -9,11 +9,13 @@ import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 
 import androidx.annotation.Nullable;
@@ -31,8 +33,12 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -51,6 +57,7 @@ public class UploadForegroundService extends Service {
     public static final String ACTION_WEB_UPDATE = "com.teledrive.cloud.WEB_UPDATE";
     public static final String ACTION_WEB_FINISH = "com.teledrive.cloud.WEB_FINISH";
     public static final String ACTION_NATIVE_UPLOAD = "com.teledrive.cloud.NATIVE_UPLOAD";
+    public static final String ACTION_NATIVE_FOLDER_UPLOAD = "com.teledrive.cloud.NATIVE_FOLDER_UPLOAD";
     public static final String ACTION_PAUSE_UPLOAD = "com.teledrive.cloud.PAUSE_UPLOAD";
     public static final String ACTION_RESUME_UPLOAD = "com.teledrive.cloud.RESUME_UPLOAD";
     public static final String ACTION_CANCEL_UPLOAD = "com.teledrive.cloud.CANCEL_UPLOAD";
@@ -74,6 +81,7 @@ public class UploadForegroundService extends Service {
     private NotificationManager notifManager;
     private PowerManager.WakeLock wakeLock;
     private ExecutorService executor;
+    private ExecutorService scanExecutor;
     private final AtomicInteger pendingNativeJobs = new AtomicInteger(0);
     private final AtomicInteger alertIdSeq = new AtomicInteger(2000);
 
@@ -114,6 +122,7 @@ public class UploadForegroundService extends Service {
         super.onCreate();
         notifManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         executor = Executors.newFixedThreadPool(2);
+        scanExecutor = Executors.newSingleThreadExecutor();
         createNotificationChannels();
     }
 
@@ -306,10 +315,26 @@ public class UploadForegroundService extends Service {
             String folderId,
             String errorMsg
     ) {
+        return updateNativeJobState(jobId, name, name, size, uploadedBytes, progress, speedBps, status, folderId, errorMsg);
+    }
+
+    private JSONObject updateNativeJobState(
+            String jobId,
+            String name,
+            String displayPath,
+            long size,
+            long uploadedBytes,
+            int progress,
+            long speedBps,
+            String status,
+            String folderId,
+            String errorMsg
+    ) {
         JSONObject obj = new JSONObject();
         try {
             obj.put("localId", jobId);
             obj.put("name", name);
+            obj.put("displayPath", (displayPath != null && !displayPath.isEmpty()) ? displayPath : name);
             obj.put("size", Math.max(0L, size));
             obj.put("uploadedBytes", Math.max(0L, uploadedBytes));
             obj.put("progress", Math.max(0, Math.min(100, progress)));
@@ -656,9 +681,260 @@ public class UploadForegroundService extends Service {
                     }
                 });
             }
+        } else if (ACTION_NATIVE_FOLDER_UPLOAD.equals(action)) {
+            final Uri treeUri = intent.getParcelableExtra("treeUri");
+            final String parentFolderId = intent.getStringExtra("folderId");
+            final String rawRootName = intent.getStringExtra("rootFolderName");
+            final String safeRootName = (rawRootName != null && !rawRootName.trim().isEmpty())
+                    ? rawRootName.trim()
+                    : "Uploaded Folder";
+            final String cookies = intent.getStringExtra("cookies");
+            String baseUrl = intent.getStringExtra("baseUrl");
+            if (baseUrl == null || baseUrl.isEmpty()) {
+                baseUrl = "https://teledrive-cloud.onrender.com";
+            }
+            if (treeUri == null) {
+                syncForegroundState(false);
+                return START_NOT_STICKY;
+            }
+
+            globalCancelRequested = false;
+            final String finalBaseUrl = baseUrl.replaceAll("/+$", "");
+            pendingNativeJobs.incrementAndGet();
+            syncForegroundState(true);
+
+            scanExecutor.submit(() -> {
+                try {
+                    ContentResolver cr = getContentResolver();
+                    String treeDocId = DocumentsContract.getTreeDocumentId(treeUri);
+                    List<FolderFileEntry> foundFiles = new ArrayList<>();
+                    Set<String> foundDirs = new LinkedHashSet<>();
+                    scanTreeRecursive(cr, treeUri, treeDocId, "", foundFiles, foundDirs, 0);
+
+                    if (globalCancelRequested) {
+                        return;
+                    }
+
+                    String remoteRootId = createRemoteFolder(finalBaseUrl, safeRootName, parentFolderId, cookies);
+                    Map<String, String> folderCache = new HashMap<>();
+                    folderCache.put("", remoteRootId);
+                    for (String subDir : foundDirs) {
+                        if (globalCancelRequested) return;
+                        getOrCreateRemoteFolderPath(finalBaseUrl, subDir, remoteRootId, folderCache, cookies);
+                    }
+
+                    Intent folderDoneBroadcast = new Intent(ACTION_BROADCAST_DONE);
+                    folderDoneBroadcast.setPackage(getPackageName());
+                    sendBroadcast(folderDoneBroadcast);
+
+                    if (foundFiles.isEmpty()) {
+                        postAlertNotification("Folder Created ✓", safeRootName + " created (0 files inside)");
+                        return;
+                    }
+
+                    final boolean suppressPerFileAlert = foundFiles.size() > 3;
+                    final AtomicInteger remainingFiles = new AtomicInteger(foundFiles.size());
+                    final AtomicInteger failedFiles = new AtomicInteger(0);
+
+                    pendingNativeJobs.addAndGet(foundFiles.size());
+
+                    ArrayList<String> targetFolderIds = new ArrayList<>(foundFiles.size());
+                    ArrayList<String> createdJobIds = new ArrayList<>(foundFiles.size());
+                    ArrayList<String> displayPaths = new ArrayList<>(foundFiles.size());
+
+                    for (FolderFileEntry entry : foundFiles) {
+                        String targetFolderId = getOrCreateRemoteFolderPath(
+                                finalBaseUrl,
+                                entry.relDirPath,
+                                remoteRootId,
+                                folderCache,
+                                cookies
+                        );
+                        String jobId = "native_" + System.currentTimeMillis() + "_" + jobIdSeq.incrementAndGet();
+                        String fullDisplayPath = safeRootName + "/" + entry.displayPath;
+                        targetFolderIds.add(targetFolderId);
+                        createdJobIds.add(jobId);
+                        displayPaths.add(fullDisplayPath);
+                        updateNativeJobState(
+                                jobId,
+                                entry.meta.name,
+                                fullDisplayPath,
+                                entry.meta.size,
+                                0,
+                                0,
+                                0,
+                                "queued",
+                                targetFolderId,
+                                null
+                        );
+                    }
+                    syncForegroundState(false);
+
+                    for (int idx = 0; idx < foundFiles.size(); idx++) {
+                        final FolderFileEntry entry = foundFiles.get(idx);
+                        final String targetFolderId = targetFolderIds.get(idx);
+                        final String jobId = createdJobIds.get(idx);
+                        final String fullDisplayPath = displayPaths.get(idx);
+                        executor.submit(() -> {
+                            try {
+                                boolean ok = uploadUriInBackground(
+                                        jobId,
+                                        entry.uri,
+                                        targetFolderId,
+                                        cookies,
+                                        finalBaseUrl,
+                                        entry.meta,
+                                        fullDisplayPath,
+                                        suppressPerFileAlert
+                                );
+                                if (!ok) {
+                                    failedFiles.incrementAndGet();
+                                }
+                                if (remainingFiles.decrementAndGet() == 0 && suppressPerFileAlert) {
+                                    int failCount = failedFiles.get();
+                                    int okCount = foundFiles.size() - failCount;
+                                    if (failCount == 0) {
+                                        postAlertNotification(
+                                                "Folder Upload Complete ✓",
+                                                safeRootName + " (" + okCount + " files saved)"
+                                        );
+                                    } else {
+                                        postAlertNotification(
+                                                "Folder Upload Finished",
+                                                safeRootName + ": " + okCount + " uploaded, " + failCount + " failed"
+                                        );
+                                    }
+                                }
+                            } finally {
+                                pendingNativeJobs.decrementAndGet();
+                                syncForegroundState(false);
+                            }
+                        });
+                    }
+                } catch (Exception e) {
+                    postAlertNotification(
+                            "Folder Upload Failed",
+                            safeRootName + ": " + (e.getMessage() != null ? e.getMessage() : "Error")
+                    );
+                } finally {
+                    pendingNativeJobs.decrementAndGet();
+                    syncForegroundState(false);
+                }
+            });
         }
 
         return START_NOT_STICKY;
+    }
+
+    private static class FolderFileEntry {
+        final Uri uri;
+        final String relDirPath;
+        final String displayPath;
+        final MetaInfo meta;
+
+        FolderFileEntry(Uri uri, String relDirPath, String displayPath, MetaInfo meta) {
+            this.uri = uri;
+            this.relDirPath = relDirPath;
+            this.displayPath = displayPath;
+            this.meta = meta;
+        }
+    }
+
+    private void scanTreeRecursive(
+            ContentResolver cr,
+            Uri treeUri,
+            String parentDocId,
+            String relDirPath,
+            List<FolderFileEntry> outFiles,
+            Set<String> outDirs,
+            int depth
+    ) {
+        if (depth > 20 || globalCancelRequested) return;
+        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
+        String[] projection = new String[]{
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE
+        };
+        try (Cursor c = cr.query(childrenUri, projection, null, null, null)) {
+            if (c == null) return;
+            int idIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID);
+            int nameIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME);
+            int mimeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE);
+            int sizeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE);
+            while (c.moveToNext()) {
+                if (globalCancelRequested) return;
+                String docId = idIdx != -1 ? c.getString(idIdx) : null;
+                if (docId == null || docId.isEmpty()) continue;
+                String name = nameIdx != -1 ? c.getString(nameIdx) : null;
+                if (name == null || name.isEmpty()) name = "unnamed";
+                String mime = mimeIdx != -1 ? c.getString(mimeIdx) : null;
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                    String subRel = (relDirPath == null || relDirPath.isEmpty())
+                            ? name
+                            : (relDirPath + "/" + name);
+                    outDirs.add(subRel);
+                    scanTreeRecursive(cr, treeUri, docId, subRel, outFiles, outDirs, depth + 1);
+                } else {
+                    Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+                    MetaInfo meta = new MetaInfo();
+                    meta.name = name;
+                    meta.mimeType = (mime != null && !mime.isEmpty()) ? mime : "application/octet-stream";
+                    meta.size = (sizeIdx != -1 && !c.isNull(sizeIdx)) ? c.getLong(sizeIdx) : -1L;
+                    if (meta.size < 0) {
+                        MetaInfo fallback = readUriMetadata(docUri);
+                        if (fallback.size >= 0) meta.size = fallback.size;
+                    }
+                    String disp = (relDirPath == null || relDirPath.isEmpty())
+                            ? name
+                            : (relDirPath + "/" + name);
+                    outFiles.add(new FolderFileEntry(docUri, relDirPath != null ? relDirPath : "", disp, meta));
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private String createRemoteFolder(String baseUrl, String name, String parentId, String cookies) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("name", name);
+        body.put("color", "#2563eb");
+        if (parentId != null && !parentId.isEmpty()) {
+            body.put("parentId", parentId);
+        }
+        JSONObject res = postJson(baseUrl + "/api/folders", body.toString(), cookies);
+        return res.getJSONObject("folder").getString("id");
+    }
+
+    private String getOrCreateRemoteFolderPath(
+            String baseUrl,
+            String relDirPath,
+            String rootFolderId,
+            Map<String, String> folderCache,
+            String cookies
+    ) throws Exception {
+        if (relDirPath == null || relDirPath.isEmpty()) {
+            return rootFolderId;
+        }
+        String cached = folderCache.get(relDirPath);
+        if (cached != null) return cached;
+
+        String[] segments = relDirPath.split("/");
+        String currentPath = "";
+        String parentId = rootFolderId;
+        for (String seg : segments) {
+            if (seg == null || seg.isEmpty()) continue;
+            currentPath = currentPath.isEmpty() ? seg : (currentPath + "/" + seg);
+            String existingId = folderCache.get(currentPath);
+            if (existingId != null) {
+                parentId = existingId;
+                continue;
+            }
+            parentId = createRemoteFolder(baseUrl, seg, parentId, cookies);
+            folderCache.put(currentPath, parentId);
+        }
+        return parentId;
     }
 
     private static class MetaInfo {
@@ -694,6 +970,7 @@ public class UploadForegroundService extends Service {
     private void waitIfPausedOrThrowCancelled(
             String jobId,
             String fileName,
+            String displayPath,
             long fileSize,
             long uploadedBytes,
             int pct,
@@ -705,7 +982,7 @@ public class UploadForegroundService extends Service {
         }
         int nid = getOrCreateNotifId(jobId);
         while (pausedJobIds.contains(jobId)) {
-            updateNativeJobState(jobId, fileName, fileSize, uploadedBytes, pct, 0, "paused", folderId, null);
+            updateNativeJobState(jobId, fileName, displayPath, fileSize, uploadedBytes, pct, 0, "paused", folderId, null);
             notifManager.notify(
                     nid,
                     buildJobNotification(jobId, nid, "Uploading " + fileName, statusText, pct, false, true)
@@ -725,20 +1002,49 @@ public class UploadForegroundService extends Service {
     }
 
     private void uploadUriInBackground(String jobId, Uri uri, String folderId, String cookies, String baseUrl, MetaInfo meta) {
+        uploadUriInBackground(jobId, uri, folderId, cookies, baseUrl, meta, meta.name, false);
+    }
+
+    private boolean uploadUriInBackground(
+            String jobId,
+            Uri uri,
+            String folderId,
+            String cookies,
+            String baseUrl,
+            MetaInfo meta,
+            String displayPath,
+            boolean suppressDoneAlert
+    ) {
         String fileName = meta.name;
+        String safeDisplayPath = (displayPath != null && !displayPath.isEmpty()) ? displayPath : fileName;
         long fileSize = meta.size;
         String mimeType = meta.mimeType;
         ContentResolver cr = getContentResolver();
 
         if (fileSize < 0) {
-            updateNativeJobState(jobId, fileName, 0, 0, 0, 0, "error", folderId, "Could not read file size");
+            MetaInfo refreshed = readUriMetadata(uri);
+            if (refreshed.size >= 0) {
+                fileSize = refreshed.size;
+            }
+        }
+        if (fileSize < 0) {
+            try (AssetFileDescriptor afd = cr.openAssetFileDescriptor(uri, "r")) {
+                if (afd != null && afd.getLength() >= 0) {
+                    fileSize = afd.getLength();
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        if (fileSize < 0) {
+            updateNativeJobState(jobId, fileName, safeDisplayPath, 0, 0, 0, 0, "error", folderId, "Could not read file size");
             postAlertNotification("Upload Failed", "Could not read file size for " + fileName);
-            return;
+            return false;
         }
 
         try {
-            waitIfPausedOrThrowCancelled(jobId, fileName, fileSize, 0, 0, "Waiting...", folderId);
-            updateNativeJobState(jobId, fileName, fileSize, 0, 0, 0, "uploading", folderId, null);
+            waitIfPausedOrThrowCancelled(jobId, fileName, safeDisplayPath, fileSize, 0, 0, "Waiting...", folderId);
+            updateNativeJobState(jobId, fileName, safeDisplayPath, fileSize, 0, 0, 0, "uploading", folderId, null);
 
             int totalChunks = Math.max(1, (int) Math.ceil((double) fileSize / CHUNK_SIZE));
             String fingerprint = fileName + ":" + fileSize + ":native:" + (folderId != null ? folderId : "root");
@@ -794,7 +1100,7 @@ public class UploadForegroundService extends Service {
                             uploadedBytes / (1024.0 * 1024.0),
                             fileSize / (1024.0 * 1024.0)
                     );
-                    waitIfPausedOrThrowCancelled(jobId, fileName, fileSize, uploadedBytes, curPct, curStatus, folderId);
+                    waitIfPausedOrThrowCancelled(jobId, fileName, safeDisplayPath, fileSize, uploadedBytes, curPct, curStatus, folderId);
 
                     postChunkWithRetry(
                             baseUrl + "/api/files/upload/" + uploadId + "/chunk?index=" + chunkIdx,
@@ -818,7 +1124,7 @@ public class UploadForegroundService extends Service {
                             speedMb
                     );
                     int nid = getOrCreateNotifId(jobId);
-                    updateNativeJobState(jobId, fileName, fileSize, uploadedBytes, pct, speedBps, "uploading", folderId, null);
+                    updateNativeJobState(jobId, fileName, safeDisplayPath, fileSize, uploadedBytes, pct, speedBps, "uploading", folderId, null);
                     notifManager.notify(
                             nid,
                             buildJobNotification(jobId, nid, "Uploading " + fileName, statusText, pct, false, pausedJobIds.contains(jobId))
@@ -837,17 +1143,24 @@ public class UploadForegroundService extends Service {
             );
             postJson(baseUrl + "/api/files/upload/" + uploadId + "/complete", "{}", cookies);
 
-            updateNativeJobState(jobId, fileName, fileSize, fileSize, 100, 0, "done", folderId, null);
-            postAlertNotification("Upload Complete ✓", fileName + " saved to TeleDrive Cloud");
+            updateNativeJobState(jobId, fileName, safeDisplayPath, fileSize, fileSize, 100, 0, "done", folderId, null);
+            if (!suppressDoneAlert) {
+                postAlertNotification("Upload Complete ✓", fileName + " saved to TeleDrive Cloud");
+            }
             Intent broadcast = new Intent(ACTION_BROADCAST_DONE);
             broadcast.setPackage(getPackageName());
             sendBroadcast(broadcast);
+            return true;
         } catch (CancelledUploadException ce) {
-            updateNativeJobState(jobId, fileName, fileSize, 0, 0, 0, "cancelled", folderId, "Cancelled");
-            postAlertNotification("Upload Cancelled", fileName + " upload cancelled");
+            updateNativeJobState(jobId, fileName, safeDisplayPath, fileSize, 0, 0, 0, "cancelled", folderId, "Cancelled");
+            if (!suppressDoneAlert) {
+                postAlertNotification("Upload Cancelled", fileName + " upload cancelled");
+            }
+            return false;
         } catch (Exception e) {
-            updateNativeJobState(jobId, fileName, fileSize, 0, 0, 0, "error", folderId, e.getMessage());
+            updateNativeJobState(jobId, fileName, safeDisplayPath, fileSize, 0, 0, 0, "error", folderId, e.getMessage());
             postAlertNotification("Upload Failed", fileName + ": " + (e.getMessage() != null ? e.getMessage() : "Error"));
+            return false;
         }
     }
 
@@ -926,6 +1239,7 @@ public class UploadForegroundService extends Service {
     public void onDestroy() {
         releaseWakeLock();
         if (executor != null) executor.shutdownNow();
+        if (scanExecutor != null) scanExecutor.shutdownNow();
         super.onDestroy();
     }
 

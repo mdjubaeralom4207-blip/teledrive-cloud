@@ -5,8 +5,10 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
+import android.provider.DocumentsContract;
 import android.webkit.CookieManager;
 
 import androidx.activity.result.ActivityResult;
@@ -54,8 +56,8 @@ public class TeleDriveNativePlugin extends Plugin {
     @PluginMethod
     public void getAppVersion(PluginCall call) {
         JSObject ret = new JSObject();
-        ret.put("versionCode", 2);
-        ret.put("versionName", "2.0");
+        ret.put("versionCode", 3);
+        ret.put("versionName", "2.1");
         call.resolve(ret);
     }
 
@@ -181,6 +183,92 @@ public class TeleDriveNativePlugin extends Plugin {
         picker.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
         picker.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         startActivityForResult(call, picker, "onFilesPicked");
+    }
+
+    @PluginMethod
+    public void pickAndUploadFolder(PluginCall call) {
+        Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        picker.addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+        );
+        startActivityForResult(call, picker, "onFolderPicked");
+    }
+
+    @ActivityCallback
+    private void onFolderPicked(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        if (result.getResultCode() != Activity.RESULT_OK
+                || result.getData() == null
+                || result.getData().getData() == null) {
+            JSObject ret = new JSObject();
+            ret.put("started", false);
+            ret.put("folderName", "");
+            call.resolve(ret);
+            return;
+        }
+
+        Uri treeUri = result.getData().getData();
+        try {
+            getContext().getContentResolver().takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+            );
+        } catch (Exception ignored) {
+        }
+
+        String rootFolderName = "";
+        try {
+            String treeDocId = DocumentsContract.getTreeDocumentId(treeUri);
+            Uri rootDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId);
+            try (Cursor c = getContext().getContentResolver().query(
+                    rootDocUri,
+                    new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME},
+                    null,
+                    null,
+                    null
+            )) {
+                if (c != null && c.moveToFirst()) {
+                    String dn = c.getString(0);
+                    if (dn != null && !dn.trim().isEmpty()) {
+                        rootFolderName = dn.trim();
+                    }
+                }
+            }
+            if (rootFolderName.isEmpty() && treeDocId != null) {
+                int colonIdx = treeDocId.lastIndexOf(':');
+                String tail = colonIdx >= 0 ? treeDocId.substring(colonIdx + 1) : treeDocId;
+                int slashIdx = tail.lastIndexOf('/');
+                String seg = slashIdx >= 0 ? tail.substring(slashIdx + 1) : tail;
+                if (!seg.trim().isEmpty()) {
+                    rootFolderName = seg.trim();
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        if (rootFolderName.isEmpty()) {
+            rootFolderName = "Uploaded Folder";
+        }
+
+        String cookies = CookieManager.getInstance().getCookie(BASE_URL);
+        String folderId = call.getString("folderId", "");
+
+        Intent svc = new Intent(getContext(), UploadForegroundService.class);
+        svc.setAction(UploadForegroundService.ACTION_NATIVE_FOLDER_UPLOAD);
+        svc.setClipData(ClipData.newRawUri("folder", treeUri));
+        svc.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+        svc.putExtra("treeUri", treeUri);
+        svc.putExtra("folderId", folderId);
+        svc.putExtra("rootFolderName", rootFolderName);
+        svc.putExtra("cookies", cookies != null ? cookies : "");
+        svc.putExtra("baseUrl", BASE_URL);
+        startServiceCompat(svc);
+
+        JSObject ret = new JSObject();
+        ret.put("started", true);
+        ret.put("folderName", rootFolderName);
+        call.resolve(ret);
     }
 
     @ActivityCallback

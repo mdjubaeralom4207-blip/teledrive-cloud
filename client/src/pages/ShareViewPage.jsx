@@ -377,8 +377,14 @@ export default function ShareViewPage({ isFolder = false }) {
       {playerFile && (
         <MediaPlayerModal
           file={playerFile}
-          streamUrlOverride={`/api/stream/${playerFile.id}?folderToken=${encodeURIComponent(folderAccessToken)}`}
-          downloadUrlOverride={`/api/download/${playerFile.id}/${encodeURIComponent(playerFile.name)}?folderToken=${encodeURIComponent(folderAccessToken)}`}
+          files={folderFiles}
+          onSelectFile={setPlayerFile}
+          getStreamUrl={(f) =>
+            `/api/stream/${f.id}?folderToken=${encodeURIComponent(folderAccessToken)}`
+          }
+          getDownloadUrl={(f) =>
+            `/api/download/${f.id}/${encodeURIComponent(f.name)}?folderToken=${encodeURIComponent(folderAccessToken)}`
+          }
           onClose={() => setPlayerFile(null)}
         />
       )}

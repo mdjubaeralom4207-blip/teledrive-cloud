@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   ArrowRight,
@@ -16,7 +16,6 @@ import TeleDriveLogo from '../components/TeleDriveLogo';
 import { apiFetch } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
-import { isNativeApp } from '../utils/nativeBridge';
 
 const PREVIEW_TABS = [
   {
@@ -63,12 +62,6 @@ export default function LandingPage() {
   const { showToast } = useToast();
   const [activeTab, setActiveTab] = useState('stream');
   const [demoLoading, setDemoLoading] = useState(false);
-
-  useEffect(() => {
-    if (user && isNativeApp()) {
-      navigate('/drive', { replace: true });
-    }
-  }, [user, navigate]);
 
   const currentTab = PREVIEW_TABS.find((t) => t.id === activeTab) || PREVIEW_TABS[0];
 

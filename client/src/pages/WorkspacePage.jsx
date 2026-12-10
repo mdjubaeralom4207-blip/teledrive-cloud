@@ -134,7 +134,7 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
   useEffect(() => {
     if (!isNativeApp()) return;
     nativeGetAppVersion().then(({ versionCode }) => {
-      if (versionCode < 2) {
+      if (versionCode < 3) {
         setOutdatedApkBanner(true);
       }
     });
@@ -766,7 +766,7 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
           {outdatedApkBanner && (
             <div className="p-3.5 rounded-2xl bg-amber-500/15 border border-amber-500/40 flex items-start justify-between gap-3 text-xs text-amber-200">
               <div>
-                <span className="font-bold text-amber-300">APK Update Required (v2.0):</span> Your phone is still running TeleDrive APK v1.0. Please install the latest APK v2.0 from GitHub Actions to enable Back-button handling, multi-file notifications, original download filenames, and single-upload Share fix.
+                <span className="font-bold text-amber-300">APK Update Available (v2.1):</span> Your phone is running an older TeleDrive APK. Please install the latest APK v2.1 from GitHub Actions to enable native Mobile Folder Upload and the new TeleDrive app icon.
               </div>
               <button
                 onClick={() => setOutdatedApkBanner(false)}
@@ -1338,7 +1338,9 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
       />
 
       <MediaPlayerModal
-        file={playerFile}
+        file={playerFile ? files.find((f) => f.id === playerFile.id) || playerFile : null}
+        files={files}
+        onSelectFile={setPlayerFile}
         onClose={() => setPlayerFile(null)}
         onShare={(f) => {
           setPlayerFile(null);
