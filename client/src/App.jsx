@@ -10,6 +10,9 @@ import AuthPage from './pages/AuthPage';
 import WorkspacePage from './pages/WorkspacePage';
 import SettingsPage from './pages/SettingsPage';
 import ShareViewPage from './pages/ShareViewPage';
+import AndroidApkPage from './pages/AndroidApkPage';
+import ComparePage from './pages/ComparePage';
+import LegalPage from './pages/LegalPage';
 import { isNativeApp } from './utils/nativeBridge';
 
 function HomeRoute() {
@@ -107,6 +110,10 @@ export default function App() {
             <EmailVerifyHandler>
               <Routes>
                 <Route path="/" element={<HomeRoute />} />
+                <Route path="/android-apk" element={<AndroidApkPage />} />
+                <Route path="/compare" element={<ComparePage />} />
+                <Route path="/privacy" element={<LegalPage type="privacy" />} />
+                <Route path="/terms" element={<LegalPage type="terms" />} />
                 <Route path="/auth" element={<AuthPage />} />
                 <Route path="/s/:shareToken" element={<ShareViewPage />} />
                 <Route path="/sf/:shareToken" element={<ShareViewPage isFolder />} />

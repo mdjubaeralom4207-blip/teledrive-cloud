@@ -192,6 +192,7 @@ export default function LandingPage() {
   const native = isNativeApp();
 
   useEffect(() => {
+    document.title = 'TeleDrive Cloud — Free Unlimited Cloud Storage, 2GB Uploads & 4K Streaming';
     fetch('/api/apk/info')
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
@@ -246,10 +247,13 @@ export default function LandingPage() {
             <a href="#how-it-works" className="hover:text-white transition">
               How It Works
             </a>
+            <Link to="/compare" className="hover:text-white transition">
+              Compare
+            </Link>
             {!native && (
-              <a href="#android-app" className="hover:text-white transition text-sky-300">
+              <Link to="/android-apk" className="hover:text-white transition text-sky-300">
                 Android APK
-              </a>
+              </Link>
             )}
             <a href="#security" className="hover:text-white transition">
               Security
@@ -642,6 +646,74 @@ export default function LandingPage() {
           </div>
         </section>
 
+        {/* 6.5 Compare Highlight & Bengali Overview */}
+        <section className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+          <div className="p-6 sm:p-7 rounded-2xl bg-[#0b1224]/90 border border-slate-800 flex flex-col justify-between space-y-5">
+            <div className="space-y-3">
+              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-500/10 border border-indigo-500/25 text-[11px] font-bold uppercase tracking-wider text-indigo-300">
+                Free Google Drive Alternative
+              </div>
+              <h2 className="text-xl sm:text-2xl font-extrabold text-white leading-snug">
+                TeleDrive vs Google Drive, MEGA &amp; TeraBox
+              </h2>
+              <p className="text-xs sm:text-sm text-slate-400 leading-relaxed">
+                Why pay monthly subscriptions for 15 GB or 20 GB caps, or deal with intrusive ads
+                and throttled downloads? See how TeleDrive Cloud compares feature-by-feature on
+                storage cap, 2 GB single-file uploads, folder uploads, 4K streaming, and privacy.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-3 pt-1">
+              <Link
+                to="/compare"
+                className="px-4 py-2.5 rounded-xl bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/40 text-blue-300 text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 transition"
+              >
+                View Full Comparison
+                <ArrowRight className="w-3.5 h-3.5" />
+              </Link>
+              {!native && (
+                <Link
+                  to="/android-apk"
+                  className="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs sm:text-sm font-semibold transition"
+                >
+                  Android APK Guide
+                </Link>
+              )}
+            </div>
+          </div>
+
+          <div
+            lang="bn"
+            className="p-6 sm:p-7 rounded-2xl bg-[#0b1224]/90 border border-slate-800 flex flex-col justify-between space-y-4"
+          >
+            <div className="space-y-3">
+              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-[11px] font-bold text-emerald-300">
+                বাংলায় সংক্ষিপ্ত পরিচিতি
+              </div>
+              <h2 className="text-xl sm:text-2xl font-extrabold text-white leading-snug">
+                ফ্রি আনলিমিটেড ক্লাউড স্টোরেজ ও টেলিগ্রাম ক্লাউড ড্রাইভ
+              </h2>
+              <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+                TeleDrive Cloud আপনার নিজের টেলিগ্রাম অ্যাকাউন্টকে গুগল ড্রাইভের মতো আধুনিক ও ফ্রি
+                আনলিমিটেড ক্লাউড স্টোরেজে রূপান্তর করে। পিসি কিংবা অফিসিয়াল Android APK ব্যবহার করে
+                সর্বোচ্চ ২ জিবি পর্যন্ত বড় ফাইল ও সম্পূর্ণ ফোল্ডার ব্যাকগ্রাউন্ডে আপলোড করুন,
+                ডাউনলোড ছাড়াই ৪কে ভিডিও স্ট্রিম করুন এবং পাসওয়ার্ড ও এক্সপায়ারি লিংক দিয়ে নিরাপদে
+                শেয়ার করুন — কোনো মাসিক সাবস্ক্রিপশন ছাড়াই।
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2 text-[11px] text-slate-300 pt-1">
+              <span className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800">
+                আনলিমিটেড ফ্রি স্টোরেজ
+              </span>
+              <span className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800">
+                মোবাইল ফোল্ডার আপলোড APK
+              </span>
+              <span className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800">
+                ৪কে ভিডিও স্ট্রিমিং
+              </span>
+            </div>
+          </div>
+        </section>
+
         {/* 7. FAQ Section */}
         <section id="faq" className="scroll-mt-20 max-w-3xl mx-auto space-y-6">
           <div className="text-center space-y-2">
@@ -722,19 +794,22 @@ export default function LandingPage() {
             <a href="#features" className="hover:text-white transition">
               Features
             </a>
-            <a href="#how-it-works" className="hover:text-white transition">
-              How It Works
-            </a>
+            <Link to="/compare" className="hover:text-white transition">
+              Compare
+            </Link>
             {!native && (
-              <a href={apkInfo.downloadUrl} className="hover:text-emerald-400 transition">
+              <Link to="/android-apk" className="hover:text-emerald-400 transition">
                 Android APK
-              </a>
+              </Link>
             )}
+            <Link to="/privacy" className="hover:text-white transition">
+              Privacy
+            </Link>
+            <Link to="/terms" className="hover:text-white transition">
+              Terms
+            </Link>
             <Link to="/auth?mode=login" className="hover:text-white transition">
               Sign In
-            </Link>
-            <Link to="/auth?mode=register" className="hover:text-white transition">
-              Create Account
             </Link>
           </div>
           <div>© {new Date().getFullYear()} TeleDrive Cloud • Telegram MTProto Storage</div>

@@ -12,6 +12,7 @@ const {
   APK_DOWNLOAD_URL,
 } = require('./config');
 const { initDb, getDb } = require('./db');
+const { renderSeoHtml } = require('./seo');
 
 const authRoutes = require('./routes/auth');
 const folderRoutes = require('./routes/folders');
@@ -96,10 +97,26 @@ app.use('/api/account', accountRoutes);
 // Serve built React frontend in production / unified mode
 const clientDist = path.resolve(__dirname, '../../client/dist');
 if (fs.existsSync(clientDist)) {
-  app.use(express.static(clientDist));
+  const indexHtmlPath = path.join(clientDist, 'index.html');
+  let indexHtmlTemplate = null;
+  if (fs.existsSync(indexHtmlPath)) {
+    indexHtmlTemplate = fs.readFileSync(indexHtmlPath, 'utf8');
+  }
+
+  // index: false so "/" and SPA routes receive per-route SEO meta tags while static assets
+  // (google verification html, robots.txt, sitemap.xml, og-image.png, /assets/*) serve directly.
+  app.use(express.static(clientDist, { index: false }));
   app.get('*', (req, res, next) => {
     if (req.path.startsWith('/api/')) return next();
-    res.sendFile(path.join(clientDist, 'index.html'));
+    if (!indexHtmlTemplate && fs.existsSync(indexHtmlPath)) {
+      indexHtmlTemplate = fs.readFileSync(indexHtmlPath, 'utf8');
+    }
+    if (!indexHtmlTemplate) {
+      return res.sendFile(indexHtmlPath);
+    }
+    const html = renderSeoHtml(indexHtmlTemplate, req.path, APP_URL);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(html);
   });
 }
 
