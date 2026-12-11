@@ -12,13 +12,18 @@ import {
   nativeResumeUpload,
   nativeCancelUpload,
   nativeRetryUpload,
+  nativeResolveUploadConflict,
 } from '../utils/nativeBridge';
+import {
+  getTransferSettings,
+  syncTransferSettingsToNative,
+  TRANSFER_SETTINGS_EVENT,
+} from '../utils/transferSettings';
 
 const UploadContext = createContext(null);
 
 const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB = 4 * 512 KB (aligned to Telegram MTProto part size)
 const CHUNK_CONCURRENCY = 2;
-const MAX_CONCURRENT_FILES = 1;
 const MAX_CHUNK_RETRIES = 8;
 const MAX_SESSION_RESTARTS = 2;
 
@@ -69,6 +74,9 @@ export function UploadProvider({ children }) {
   const { showToast } = useToast();
   const [queue, setQueue] = useState([]);
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [maxConcurrentUploads, setMaxConcurrentUploads] = useState(
+    () => getTransferSettings().maxUploads
+  );
   const [notifPermission, setNotifPermission] = useState(() =>
     typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported'
   );
@@ -78,34 +86,124 @@ export function UploadProvider({ children }) {
   const pausedRef = useRef(new Set());
   const queueRef = useRef([]);
   const pendingTasksRef = useRef([]);
-  const runningCountRef = useRef(0);
+  const pausedPendingMapRef = useRef(new Map());
+  const activeSlotIdsRef = useRef(new Set());
+  const slotWaitersRef = useRef([]);
+  const maxConcurrentUploadsRef = useRef(maxConcurrentUploads);
+  const processFileRef = useRef(null);
   const wakeLockRef = useRef(null);
   const lastNativeNoticeMapRef = useRef(new Map());
   const taskMetaMapRef = useRef(new Map());
+  const webConflictMetaRef = useRef(new Map());
 
   useEffect(() => {
     queueRef.current = queue;
   }, [queue]);
 
+  useEffect(() => {
+    maxConcurrentUploadsRef.current = maxConcurrentUploads;
+  }, [maxConcurrentUploads]);
+
+  const wakeWaitersFor = useCallback((localId) => {
+    if (!slotWaitersRef.current.length) return;
+    const remaining = [];
+    for (const w of slotWaitersRef.current) {
+      if (w.localId === localId) {
+        w.resolve();
+      } else {
+        remaining.push(w);
+      }
+    }
+    slotWaitersRef.current = remaining;
+  }, []);
+
+  const pumpQueue = useCallback(() => {
+    const limit = maxConcurrentUploadsRef.current;
+
+    while (activeSlotIdsRef.current.size < limit && slotWaitersRef.current.length > 0) {
+      const waiter = slotWaitersRef.current.shift();
+      if (!waiter) continue;
+      if (cancelledRef.current.has(waiter.localId) || pausedRef.current.has(waiter.localId)) {
+        waiter.resolve();
+        continue;
+      }
+      activeSlotIdsRef.current.add(waiter.localId);
+      waiter.resolve();
+    }
+
+    while (activeSlotIdsRef.current.size < limit && pendingTasksRef.current.length > 0) {
+      const task = pendingTasksRef.current.shift();
+      if (!task || cancelledRef.current.has(task.localId)) continue;
+      if (pausedRef.current.has(task.localId)) {
+        pausedPendingMapRef.current.set(task.localId, task);
+        continue;
+      }
+      activeSlotIdsRef.current.add(task.localId);
+      const runner = processFileRef.current;
+      if (runner) {
+        runner(task.localId, task.file, task.folderId, task.overrideName || null).finally(() => {
+          activeSlotIdsRef.current.delete(task.localId);
+          pumpQueue();
+        });
+      } else {
+        activeSlotIdsRef.current.delete(task.localId);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    syncTransferSettingsToNative();
+
+    const applySettings = (nextUploads) => {
+      const clamped = Math.max(1, Math.min(10, Number(nextUploads) || 3));
+      maxConcurrentUploadsRef.current = clamped;
+      setMaxConcurrentUploads(clamped);
+      pumpQueue();
+    };
+
+    const onSettingsChanged = (ev) => {
+      const val = ev?.detail?.maxUploads ?? getTransferSettings().maxUploads;
+      applySettings(val);
+    };
+
+    const onStorage = (ev) => {
+      if (ev.key === 'td_max_concurrent_uploads') {
+        applySettings(getTransferSettings().maxUploads);
+      }
+    };
+
+    window.addEventListener(TRANSFER_SETTINGS_EVENT, onSettingsChanged);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener(TRANSFER_SETTINGS_EVENT, onSettingsChanged);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [pumpQueue]);
+
   const mapNativeJob = useCallback((raw) => {
     if (!raw || !raw.localId) return null;
     const pct = Number(raw.progress || 0);
+    const isConflict = raw.status === 'conflict';
     const status =
       raw.status === 'queued'
         ? 'uploading'
         : raw.status === 'cancelled'
         ? 'cancelled'
         : raw.status || 'uploading';
-    const phase =
-      raw.status === 'queued'
-        ? 'Native BG Queued'
-        : raw.status === 'paused'
-        ? 'Paused (Native BG)'
-        : raw.status === 'done'
-        ? 'Uploaded to Cloud'
-        : raw.status === 'error'
-        ? raw.error || 'Upload failed'
-        : 'Native Background Upload';
+    const phase = isConflict
+      ? raw.error ||
+        (raw.conflictType === 'folder'
+          ? 'Duplicate folder detected — Choose action'
+          : 'Duplicate file detected — Choose action')
+      : raw.status === 'queued'
+      ? 'Native BG Queued'
+      : raw.status === 'paused'
+      ? 'Paused (Native BG)'
+      : raw.status === 'done'
+      ? 'Uploaded to Cloud'
+      : raw.status === 'error'
+      ? raw.error || 'Upload failed'
+      : 'Native Background Upload';
     return {
       localId: raw.localId,
       name: raw.name || 'upload.bin',
@@ -121,6 +219,15 @@ export function UploadProvider({ children }) {
       error: raw.error || null,
       source: 'native',
       folderId: raw.folderId || null,
+      conflict: isConflict
+        ? {
+            type: raw.conflictType || 'file',
+            existingId: raw.existingId || '',
+            existingName: raw.existingName || raw.name || '',
+            existingSize: Number(raw.existingSize || 0),
+            suggestedName: raw.suggestedName || raw.name || '',
+          }
+        : null,
     };
   }, []);
 
@@ -169,6 +276,13 @@ export function UploadProvider({ children }) {
         webJobs.forEach((j) => {
           if (j.status === 'uploading') {
             pausedRef.current.add(j.localId);
+            activeSlotIdsRef.current.delete(j.localId);
+            wakeWaitersFor(j.localId);
+            const idx = pendingTasksRef.current.findIndex((t) => t.localId === j.localId);
+            if (idx !== -1) {
+              const [removed] = pendingTasksRef.current.splice(idx, 1);
+              pausedPendingMapRef.current.set(j.localId, removed);
+            }
           }
         });
         setQueue((prev) =>
@@ -180,24 +294,34 @@ export function UploadProvider({ children }) {
               : j
           )
         );
+        pumpQueue();
       } else if (command === 'resume') {
-        webJobs.forEach((j) => pausedRef.current.delete(j.localId));
+        webJobs.forEach((j) => {
+          pausedRef.current.delete(j.localId);
+          const pausedTask = pausedPendingMapRef.current.get(j.localId);
+          if (pausedTask) {
+            pausedPendingMapRef.current.delete(j.localId);
+            pendingTasksRef.current.unshift(pausedTask);
+          }
+        });
         setQueue((prev) =>
           prev.map((j) =>
             j.source !== 'native' &&
             (!targetJobId || j.localId === targetJobId) &&
             j.status === 'paused'
-              ? { ...j, status: 'uploading', phase: 'Resuming...' }
+              ? { ...j, status: 'uploading', phase: 'Queued (Resuming...)' }
               : j
           )
         );
+        pumpQueue();
       } else if (command === 'cancel') {
-        const matchedIds = new Set();
         webJobs.forEach((j) => {
           if (j.status === 'uploading' || j.status === 'paused') {
-            matchedIds.add(j.localId);
             cancelledRef.current.add(j.localId);
             pausedRef.current.delete(j.localId);
+            pausedPendingMapRef.current.delete(j.localId);
+            activeSlotIdsRef.current.delete(j.localId);
+            wakeWaitersFor(j.localId);
             if (j.uploadId) {
               apiFetch(`/files/upload/${j.uploadId}`, { method: 'DELETE' }).catch(() => {});
             }
@@ -210,6 +334,7 @@ export function UploadProvider({ children }) {
           pendingTasksRef.current = [];
           setQueue((prev) => prev.filter((j) => j.source === 'native' || j.status === 'done'));
         }
+        pumpQueue();
       }
     };
 
@@ -235,7 +360,7 @@ export function UploadProvider({ children }) {
       window.removeEventListener('teledrive-native-progress', onNativeProgress);
       window.removeEventListener('teledrive-native-upload-control', onNativeControl);
     };
-  }, [mapNativeJob]);
+  }, [mapNativeJob, pumpQueue, wakeWaitersFor]);
 
   const requestNotificationPermission = useCallback(async () => {
     if (typeof window === 'undefined' || !('Notification' in window)) {
@@ -288,16 +413,56 @@ export function UploadProvider({ children }) {
     setQueue((prev) => prev.map((j) => (j.localId === localId ? { ...j, ...patch } : j)));
   }, []);
 
+  const waitIfPausedAndEnsureSlot = useCallback(
+    async (localId, resumePhase = null) => {
+      while (true) {
+        if (cancelledRef.current.has(localId)) {
+          throw new Error('Cancelled');
+        }
+        if (pausedRef.current.has(localId)) {
+          if (activeSlotIdsRef.current.delete(localId)) {
+            pumpQueue();
+          }
+          while (pausedRef.current.has(localId)) {
+            if (cancelledRef.current.has(localId)) {
+              throw new Error('Cancelled');
+            }
+            await new Promise((r) => setTimeout(r, 250));
+          }
+          continue;
+        }
+        if (activeSlotIdsRef.current.has(localId)) {
+          if (resumePhase) {
+            updateJob(localId, { status: 'uploading', phase: resumePhase });
+          }
+          return;
+        }
+        if (activeSlotIdsRef.current.size < maxConcurrentUploadsRef.current) {
+          activeSlotIdsRef.current.add(localId);
+          if (resumePhase) {
+            updateJob(localId, { status: 'uploading', phase: resumePhase });
+          }
+          return;
+        }
+        updateJob(localId, {
+          status: 'uploading',
+          phase: 'Queued (Waiting for slot...)',
+          speedBps: 0,
+        });
+        await new Promise((resolve) => {
+          slotWaitersRef.current.push({ localId, resolve });
+        });
+      }
+    },
+    [pumpQueue, updateJob]
+  );
+
   const apiFetchWithRetry = useCallback(
     async (path, options, { localId = null, label = 'request', maxRetries = 8 } = {}) => {
       let attempt = 0;
       while (true) {
-        if (localId && cancelledRef.current.has(localId)) {
-          throw new Error('Cancelled');
-        }
-        while (localId && pausedRef.current.has(localId)) {
-          if (cancelledRef.current.has(localId)) throw new Error('Cancelled');
-          await new Promise((r) => setTimeout(r, 300));
+        if (localId) {
+          await waitIfPausedAndEnsureSlot(localId);
         }
         try {
           return await apiFetch(path, options);
@@ -322,7 +487,7 @@ export function UploadProvider({ children }) {
         }
       }
     },
-    [updateJob]
+    [updateJob, waitIfPausedAndEnsureSlot]
   );
 
   const uploadSingleChunk = (uploadId, chunkIndex, blob, onProgress) => {
@@ -396,13 +561,14 @@ export function UploadProvider({ children }) {
   };
 
   const processFile = useCallback(
-    async (localId, file, folderId) => {
+    async (localId, file, folderId, overrideName = null) => {
+      const effectiveName = overrideName || file.name;
       const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
-      const fingerprint = `${file.name}:${file.size}:${file.lastModified}:${folderId || 'root'}`;
+      const fingerprint = `${effectiveName}:${file.size}:${file.lastModified}:${folderId || 'root'}`;
       let uploadId = null;
 
       try {
-        updateJob(localId, { phase: 'Generating thumbnail & metadata...' });
+        await waitIfPausedAndEnsureSlot(localId, 'Generating thumbnail & metadata...');
         const { thumbnail, duration } = await extractMediaMeta(file);
 
         for (let sessionAttempt = 0; sessionAttempt <= MAX_SESSION_RESTARTS; sessionAttempt += 1) {
@@ -422,7 +588,7 @@ export function UploadProvider({ children }) {
               method: 'POST',
               body: {
                 folderId: folderId || null,
-                name: file.name,
+                name: effectiveName,
                 size: file.size,
                 mimeType: file.type || 'application/octet-stream',
                 totalChunks,
@@ -448,7 +614,7 @@ export function UploadProvider({ children }) {
           if (initRes.resumed && alreadyDoneSet.size > 0) {
             const resumedBytes = Array.from(chunkBytes.values()).reduce((a, b) => a + b, 0);
             const resumedPct = file.size > 0 ? Math.min(99, Math.round((resumedBytes / file.size) * 100)) : 0;
-            showToast(`Resuming "${file.name}" from ${resumedPct}%`, 'info');
+            showToast(`Resuming "${effectiveName}" from ${resumedPct}%`, 'info');
             updateJob(localId, {
               uploadId,
               uploadedBytes: resumedBytes,
@@ -458,7 +624,7 @@ export function UploadProvider({ children }) {
             if (isNativeApp()) {
               nativeStartNotice({
                 jobId: localId,
-                title: `Resuming ${file.name}`,
+                title: `Resuming ${effectiveName}`,
                 text: `Resumed from ${resumedPct}%`,
                 progress: resumedPct,
               });
@@ -466,12 +632,12 @@ export function UploadProvider({ children }) {
           } else {
             updateJob(localId, { uploadId, phase: 'Uploading directly to Cloud' });
             if (sessionAttempt === 0) {
-              sendSystemNotification('Uploading to TeleDrive Cloud', `Uploading ${file.name}...`, `upload-${localId}`);
+              sendSystemNotification('Uploading to TeleDrive Cloud', `Uploading ${effectiveName}...`, `upload-${localId}`);
             }
             if (isNativeApp()) {
               nativeStartNotice({
                 jobId: localId,
-                title: `Uploading ${file.name}`,
+                title: `Uploading ${effectiveName}`,
                 text: 'Connecting to TeleDrive Cloud...',
                 progress: 0,
               });
@@ -498,7 +664,7 @@ export function UploadProvider({ children }) {
               lastNotifPct = pct;
               sendSystemNotification(
                 `Uploading ${pct}% — TeleDrive`,
-                `${file.name} (${Math.round((speedBps / (1024 * 1024)) * 10) / 10} MB/s)`,
+                `${effectiveName} (${Math.round((speedBps / (1024 * 1024)) * 10) / 10} MB/s)`,
                 `upload-${localId}`
               );
             }
@@ -513,7 +679,7 @@ export function UploadProvider({ children }) {
                 const mbSpeed = (speedBps / (1024 * 1024)).toFixed(1);
                 nativeUpdateNotice({
                   jobId: localId,
-                  title: `Uploading ${file.name}`,
+                  title: `Uploading ${effectiveName}`,
                   text: `${pct}% • ${mbDone} / ${mbTotal} MB (${mbSpeed} MB/s)`,
                   progress: pct,
                   indeterminate: false,
@@ -533,10 +699,7 @@ export function UploadProvider({ children }) {
           let nextChunkIdx = 0;
           const worker = async () => {
             while (true) {
-              while (pausedRef.current.has(localId)) {
-                if (cancelledRef.current.has(localId)) return;
-                await new Promise((r) => setTimeout(r, 300));
-              }
+              await waitIfPausedAndEnsureSlot(localId, 'Uploading directly to Cloud');
               if (cancelledRef.current.has(localId)) return;
               const idx = nextChunkIdx;
               nextChunkIdx += 1;
@@ -557,7 +720,11 @@ export function UploadProvider({ children }) {
           };
 
           try {
-            const workers = Array.from({ length: Math.min(CHUNK_CONCURRENCY, totalChunks) }, () => worker());
+            const perFileChunkConcurrency = maxConcurrentUploadsRef.current >= 3 ? 1 : CHUNK_CONCURRENCY;
+            const workers = Array.from(
+              { length: Math.min(perFileChunkConcurrency, totalChunks) },
+              () => worker()
+            );
             await Promise.all(workers);
 
             if (cancelledRef.current.has(localId)) {
@@ -581,14 +748,14 @@ export function UploadProvider({ children }) {
               taskMetaMapRef.current.delete(localId);
               updateJob(localId, { status: 'done', phase: 'Completed', cloudPercent: 100, file: compRes.file });
               notifyComplete(compRes.file);
-              showToast(`${file.name} uploaded to TeleDrive Cloud`, 'success');
-              sendSystemNotification('Upload Complete ✓', `${file.name} is saved to TeleDrive Cloud.`, `upload-${localId}`);
+              showToast(`${effectiveName} uploaded to TeleDrive Cloud`, 'success');
+              sendSystemNotification('Upload Complete ✓', `${effectiveName} is saved to TeleDrive Cloud.`, `upload-${localId}`);
               if (isNativeApp()) {
                 lastNativeNoticeMapRef.current.delete(localId);
                 nativeFinishNotice({
                   jobId: localId,
                   title: 'Upload Complete ✓',
-                  text: `${file.name} saved to TeleDrive Cloud`,
+                  text: `${effectiveName} saved to TeleDrive Cloud`,
                 });
               }
               return;
@@ -607,14 +774,14 @@ export function UploadProvider({ children }) {
                 taskMetaMapRef.current.delete(localId);
                 updateJob(localId, { status: 'done', phase: 'Completed', cloudPercent: 100, file: st.file });
                 notifyComplete(st.file);
-                showToast(`${file.name} uploaded to TeleDrive Cloud`, 'success');
-                sendSystemNotification('Upload Complete ✓', `${file.name} is saved to TeleDrive Cloud.`, `upload-${localId}`);
+                showToast(`${effectiveName} uploaded to TeleDrive Cloud`, 'success');
+                sendSystemNotification('Upload Complete ✓', `${effectiveName} is saved to TeleDrive Cloud.`, `upload-${localId}`);
                 if (isNativeApp()) {
                   lastNativeNoticeMapRef.current.delete(localId);
                   nativeFinishNotice({
                     jobId: localId,
                     title: 'Upload Complete ✓',
-                    text: `${file.name} saved to TeleDrive Cloud`,
+                    text: `${effectiveName} saved to TeleDrive Cloud`,
                   });
                 }
                 return;
@@ -648,65 +815,64 @@ export function UploadProvider({ children }) {
             error: err.message,
             speedBps: 0,
           });
-          showToast(`Upload failed (${file.name}): ${err.message}`, 'error');
-          sendSystemNotification('Upload Failed', `${file.name}: ${err.message}`, `upload-${localId}`);
+          showToast(`Upload failed (${effectiveName}): ${err.message}`, 'error');
+          sendSystemNotification('Upload Failed', `${effectiveName}: ${err.message}`, `upload-${localId}`);
           if (isNativeApp()) {
             lastNativeNoticeMapRef.current.delete(localId);
             nativeFinishNotice({
               jobId: localId,
               title: 'Upload Failed',
-              text: `${file.name}: ${err.message}`,
+              text: `${effectiveName}: ${err.message}`,
             });
           }
         }
       }
     },
-    [apiFetchWithRetry, notifyComplete, showToast, updateJob]
+    [apiFetchWithRetry, notifyComplete, showToast, updateJob, waitIfPausedAndEnsureSlot]
   );
 
-  const pumpQueue = useCallback(() => {
-    while (runningCountRef.current < MAX_CONCURRENT_FILES && pendingTasksRef.current.length > 0) {
-      const task = pendingTasksRef.current.shift();
-      if (!task || cancelledRef.current.has(task.localId)) continue;
-      runningCountRef.current += 1;
-      processFile(task.localId, task.file, task.folderId).finally(() => {
-        runningCountRef.current = Math.max(0, runningCountRef.current - 1);
-        pumpQueue();
-      });
-    }
+  useEffect(() => {
+    processFileRef.current = processFile;
   }, [processFile]);
 
   const enqueueItems = useCallback(
     (items) => {
       if (!items.length) return;
-      const newJobs = items.map(({ file, folderId, displayPath }) => ({
-        localId: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        name: file.name,
-        displayPath: displayPath || file.name,
-        size: file.size,
-        uploadedBytes: 0,
-        percent: 0,
-        cloudPercent: 0,
-        speedBps: 0,
-        etaSec: 0,
-        status: 'uploading',
-        phase: 'Queued',
-        error: null,
-        uploadId: null,
-        file: null,
-      }));
+      const newJobs = items.map(({ file, folderId, displayPath, overrideName }) => {
+        const effectiveName = overrideName || file.name;
+        return {
+          localId: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          name: effectiveName,
+          displayPath: displayPath || effectiveName,
+          size: file.size,
+          uploadedBytes: 0,
+          percent: 0,
+          cloudPercent: 0,
+          speedBps: 0,
+          etaSec: 0,
+          status: 'uploading',
+          phase: 'Queued',
+          error: null,
+          uploadId: null,
+          file: null,
+          conflict: null,
+        };
+      });
 
       setQueue((prev) => [...newJobs, ...prev]);
       newJobs.forEach((job, idx) => {
+        const overrideName = items[idx].overrideName || null;
         taskMetaMapRef.current.set(job.localId, {
           file: items[idx].file,
           folderId: items[idx].folderId,
           displayPath: job.displayPath,
+          overrideName,
         });
         pendingTasksRef.current.push({
           localId: job.localId,
           file: items[idx].file,
           folderId: items[idx].folderId,
+          overrideName,
         });
       });
       pumpQueue();
@@ -715,18 +881,150 @@ export function UploadProvider({ children }) {
   );
 
   const startUploads = useCallback(
-    (fileList, folderId = null) => {
+    async (fileList, folderId = null) => {
       const files = Array.from(fileList || []);
       if (files.length === 0) return;
-      enqueueItems(files.map((file) => ({ file, folderId: folderId || null, displayPath: file.name })));
+
+      let dupMap = new Map();
+      try {
+        const res = await apiFetch('/files/check-duplicates', {
+          method: 'POST',
+          body: { folderId: folderId || null, names: files.map((f) => f.name) },
+        });
+        for (const d of res.duplicateFiles || []) {
+          dupMap.set(String(d.name).toLowerCase(), d);
+        }
+      } catch {
+        // proceed normally if duplicate check fails
+      }
+
+      const normalItems = [];
+      const conflictJobs = [];
+      for (const file of files) {
+        const match = dupMap.get(file.name.toLowerCase());
+        if (match) {
+          const localId = `conflict_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+          webConflictMetaRef.current.set(localId, {
+            type: 'file',
+            file,
+            folderId: folderId || null,
+            displayPath: file.name,
+            existingId: match.id,
+            existingName: match.existingName || file.name,
+            existingSize: Number(match.size || 0),
+            suggestedName: match.suggestedName || file.name,
+          });
+          conflictJobs.push({
+            localId,
+            name: file.name,
+            displayPath: file.name,
+            size: file.size,
+            uploadedBytes: 0,
+            percent: 0,
+            cloudPercent: 0,
+            speedBps: 0,
+            etaSec: 0,
+            status: 'conflict',
+            phase: 'Duplicate file detected — Choose action',
+            error: null,
+            uploadId: null,
+            file: null,
+            conflict: {
+              type: 'file',
+              existingId: match.id,
+              existingName: match.existingName || file.name,
+              existingSize: Number(match.size || 0),
+              suggestedName: match.suggestedName || file.name,
+            },
+          });
+        } else {
+          normalItems.push({ file, folderId: folderId || null, displayPath: file.name });
+        }
+      }
+
+      if (normalItems.length > 0) {
+        enqueueItems(normalItems);
+      }
+      if (conflictJobs.length > 0) {
+        setQueue((prev) => [...conflictJobs, ...prev]);
+        setIsModalOpen(true);
+        showToast(
+          `${conflictJobs.length} duplicate file(s) paused — Rename, Replace, or Remove`,
+          'info',
+          5000
+        );
+      }
     },
-    [enqueueItems]
+    [enqueueItems, showToast]
   );
 
   const startFolderUpload = useCallback(
-    async (fileList, rootParentFolderId = null) => {
+    async (fileList, rootParentFolderId = null, { skipRootDuplicateCheck = false, renameRootTo = null } = {}) => {
       const files = Array.from(fileList || []);
       if (files.length === 0) return;
+
+      const getRelPath = (file) => file._relativePath || file.webkitRelativePath || file.name;
+      const firstRel = getRelPath(files[0]);
+      const firstSlash = firstRel.indexOf('/');
+      const rawRootName = firstSlash > 0 ? firstRel.slice(0, firstSlash) : '';
+
+      if (!skipRootDuplicateCheck && rawRootName) {
+        try {
+          const res = await apiFetch('/files/check-duplicates', {
+            method: 'POST',
+            body: { folderId: rootParentFolderId || null, folderNames: [rawRootName] },
+          });
+          const dupFolder = res.duplicateFolders?.[0];
+          if (dupFolder) {
+            const localId = `conflict_folder_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+            const totalSize = files.reduce((acc, f) => acc + Number(f.size || 0), 0);
+            webConflictMetaRef.current.set(localId, {
+              type: 'folder',
+              files,
+              rootParentFolderId: rootParentFolderId || null,
+              rootFolderName: rawRootName,
+              existingId: dupFolder.id,
+              existingName: dupFolder.existingName || rawRootName,
+              suggestedName: dupFolder.suggestedName || `${rawRootName} (1)`,
+            });
+            setQueue((prev) => [
+              {
+                localId,
+                name: rawRootName,
+                displayPath: `${rawRootName}/ (${files.length} files)`,
+                size: totalSize,
+                uploadedBytes: 0,
+                percent: 0,
+                cloudPercent: 0,
+                speedBps: 0,
+                etaSec: 0,
+                status: 'conflict',
+                phase: 'Duplicate folder detected — Choose action',
+                error: null,
+                uploadId: null,
+                file: null,
+                conflict: {
+                  type: 'folder',
+                  existingId: dupFolder.id,
+                  existingName: dupFolder.existingName || rawRootName,
+                  existingSize: 0,
+                  suggestedName: dupFolder.suggestedName || `${rawRootName} (1)`,
+                },
+              },
+              ...prev,
+            ]);
+            setIsModalOpen(true);
+            showToast(
+              `Folder "${rawRootName}" already exists — paused. Rename, Replace, or Cancel.`,
+              'info',
+              5000
+            );
+            return;
+          }
+        } catch {
+          // proceed if check fails
+        }
+      }
 
       const folderCache = new Map();
       folderCache.set('', rootParentFolderId || null);
@@ -763,7 +1061,10 @@ export function UploadProvider({ children }) {
         showToast(`Preparing ${files.length} files from folder...`, 'info');
         const items = [];
         for (const file of files) {
-          const relPath = file._relativePath || file.webkitRelativePath || file.name;
+          let relPath = getRelPath(file);
+          if (renameRootTo && rawRootName && relPath.startsWith(`${rawRootName}/`)) {
+            relPath = `${renameRootTo}/${relPath.slice(rawRootName.length + 1)}`;
+          }
           const lastSlash = relPath.lastIndexOf('/');
           const dirPath = lastSlash > 0 ? relPath.slice(0, lastSlash) : '';
           const targetFolderId = await getOrCreateFolderPath(dirPath);
@@ -788,7 +1089,15 @@ export function UploadProvider({ children }) {
         return;
       }
       pausedRef.current.add(localId);
+      activeSlotIdsRef.current.delete(localId);
+      wakeWaitersFor(localId);
+      const pendingIdx = pendingTasksRef.current.findIndex((t) => t.localId === localId);
+      if (pendingIdx !== -1) {
+        const [removed] = pendingTasksRef.current.splice(pendingIdx, 1);
+        pausedPendingMapRef.current.set(localId, removed);
+      }
       updateJob(localId, { status: 'paused', phase: 'Paused', speedBps: 0 });
+      pumpQueue();
       if (isNativeApp()) {
         nativeUpdateNotice({
           jobId: localId,
@@ -800,7 +1109,7 @@ export function UploadProvider({ children }) {
         });
       }
     },
-    [updateJob]
+    [pumpQueue, updateJob, wakeWaitersFor]
   );
 
   const resumeJob = useCallback(
@@ -813,7 +1122,13 @@ export function UploadProvider({ children }) {
         return;
       }
       pausedRef.current.delete(localId);
-      updateJob(localId, { status: 'uploading', phase: 'Resuming upload...' });
+      const pausedTask = pausedPendingMapRef.current.get(localId);
+      if (pausedTask) {
+        pausedPendingMapRef.current.delete(localId);
+        pendingTasksRef.current.unshift(pausedTask);
+      }
+      updateJob(localId, { status: 'uploading', phase: 'Queued (Resuming...)' });
+      pumpQueue();
       if (isNativeApp()) {
         nativeUpdateNotice({
           jobId: localId,
@@ -825,19 +1140,27 @@ export function UploadProvider({ children }) {
         });
       }
     },
-    [updateJob]
+    [pumpQueue, updateJob]
   );
 
   const cancelJob = useCallback(
     async (localId) => {
       cancelledRef.current.add(localId);
       pausedRef.current.delete(localId);
+      pausedPendingMapRef.current.delete(localId);
+      activeSlotIdsRef.current.delete(localId);
+      wakeWaitersFor(localId);
       lastNativeNoticeMapRef.current.delete(localId);
       taskMetaMapRef.current.delete(localId);
+      webConflictMetaRef.current.delete(localId);
       pendingTasksRef.current = pendingTasksRef.current.filter((t) => t.localId !== localId);
       const target = queueRef.current.find((j) => j.localId === localId);
       if (target?.source === 'native') {
-        await nativeCancelUpload(localId);
+        if (target.status === 'conflict') {
+          await nativeResolveUploadConflict({ jobId: localId, action: 'cancel' });
+        } else {
+          await nativeCancelUpload(localId);
+        }
         setQueue((prev) => prev.filter((j) => j.localId !== localId));
         return;
       }
@@ -848,8 +1171,9 @@ export function UploadProvider({ children }) {
         nativeFinishNotice({ jobId: localId, title: '', text: '' });
       }
       setQueue((prev) => prev.filter((j) => j.localId !== localId));
+      pumpQueue();
     },
-    []
+    [pumpQueue, wakeWaitersFor]
   );
 
   const retryJob = useCallback(
@@ -877,6 +1201,9 @@ export function UploadProvider({ children }) {
       }
       cancelledRef.current.delete(localId);
       pausedRef.current.delete(localId);
+      pausedPendingMapRef.current.delete(localId);
+      activeSlotIdsRef.current.delete(localId);
+      wakeWaitersFor(localId);
       updateJob(localId, {
         status: 'uploading',
         phase: 'Queued for retry...',
@@ -890,10 +1217,11 @@ export function UploadProvider({ children }) {
         localId,
         file: meta.file,
         folderId: meta.folderId,
+        overrideName: meta.overrideName || null,
       });
       pumpQueue();
     },
-    [pumpQueue, showToast, updateJob]
+    [pumpQueue, showToast, updateJob, wakeWaitersFor]
   );
 
   const retryAllFailed = useCallback(async () => {
@@ -904,25 +1232,158 @@ export function UploadProvider({ children }) {
     }
   }, [retryJob]);
 
+  const resolveConflict = useCallback(
+    async (localId, action, customName = '') => {
+      const target = queueRef.current.find((j) => j.localId === localId);
+      if (!target || target.status !== 'conflict') return;
+
+      if (target.source === 'native') {
+        const ok = await nativeResolveUploadConflict({
+          jobId: localId,
+          action,
+          newName: customName,
+        });
+        if (!ok) {
+          showToast('Please update TeleDrive APK to resolve native conflicts.', 'info');
+          return;
+        }
+        if (action === 'cancel' || target.conflict?.type === 'folder') {
+          setQueue((prev) => prev.filter((j) => j.localId !== localId));
+        } else {
+          const nextName =
+            action === 'rename'
+              ? customName.trim().replace(/[\\/:*?"<>|]/g, '_') || target.conflict?.suggestedName || target.name
+              : target.name;
+          updateJob(localId, {
+            name: nextName,
+            status: 'uploading',
+            phase: action === 'replace' ? 'Replacing existing...' : 'Resuming with new name...',
+            conflict: null,
+            error: null,
+          });
+        }
+        return;
+      }
+
+      const meta = webConflictMetaRef.current.get(localId);
+      if (!meta) {
+        setQueue((prev) => prev.filter((j) => j.localId !== localId));
+        return;
+      }
+
+      if (action === 'cancel') {
+        webConflictMetaRef.current.delete(localId);
+        setQueue((prev) => prev.filter((j) => j.localId !== localId));
+        return;
+      }
+
+      if (meta.type === 'file') {
+        try {
+          if (action === 'replace' && meta.existingId) {
+            updateJob(localId, { phase: 'Removing existing file...' });
+            await apiFetch(`/files/${meta.existingId}`, { method: 'DELETE' });
+            notifyComplete(null);
+          }
+          const finalName =
+            action === 'rename'
+              ? customName.trim().replace(/[\\/:*?"<>|]/g, '_') || meta.suggestedName || meta.file.name
+              : meta.file.name;
+
+          webConflictMetaRef.current.delete(localId);
+          updateJob(localId, {
+            name: finalName,
+            displayPath: finalName,
+            status: 'uploading',
+            phase: 'Queued',
+            conflict: null,
+            error: null,
+          });
+          taskMetaMapRef.current.set(localId, {
+            file: meta.file,
+            folderId: meta.folderId,
+            displayPath: finalName,
+            overrideName: finalName,
+          });
+          pendingTasksRef.current.push({
+            localId,
+            file: meta.file,
+            folderId: meta.folderId,
+            overrideName: finalName,
+          });
+          pumpQueue();
+        } catch (err) {
+          showToast(err?.message || 'Failed to replace existing file', 'error');
+          updateJob(localId, { phase: 'Duplicate file detected — Choose action' });
+        }
+        return;
+      }
+
+      if (meta.type === 'folder') {
+        try {
+          if (action === 'replace' && meta.existingId) {
+            updateJob(localId, { phase: 'Removing existing folder...' });
+            await apiFetch(`/folders/${meta.existingId}`, { method: 'DELETE' });
+            notifyComplete(null);
+          }
+          const newRoot =
+            action === 'rename'
+              ? customName.trim().replace(/[\\/:*?"<>|]/g, '_') || meta.suggestedName || meta.rootFolderName
+              : null;
+          webConflictMetaRef.current.delete(localId);
+          setQueue((prev) => prev.filter((j) => j.localId !== localId));
+          await startFolderUpload(meta.files, meta.rootParentFolderId, {
+            skipRootDuplicateCheck: true,
+            renameRootTo: newRoot,
+          });
+        } catch (err) {
+          showToast(err?.message || 'Failed to replace existing folder', 'error');
+          updateJob(localId, { phase: 'Duplicate folder detected — Choose action' });
+        }
+      }
+    },
+    [notifyComplete, pumpQueue, showToast, startFolderUpload, updateJob]
+  );
+
+  const resolveAllConflicts = useCallback(
+    async (action) => {
+      const conflicts = queueRef.current.filter((j) => j.status === 'conflict');
+      for (const job of conflicts) {
+        await resolveConflict(job.localId, action, job.conflict?.suggestedName || '');
+      }
+    },
+    [resolveConflict]
+  );
+
   const dismissJob = useCallback((localId) => {
     taskMetaMapRef.current.delete(localId);
+    webConflictMetaRef.current.delete(localId);
     cancelledRef.current.delete(localId);
     pausedRef.current.delete(localId);
+    pausedPendingMapRef.current.delete(localId);
     setQueue((prev) => prev.filter((j) => j.localId !== localId));
   }, []);
 
   const cancelAll = useCallback(async () => {
-    const active = queueRef.current.filter((j) => j.status === 'uploading' || j.status === 'paused');
+    const active = queueRef.current.filter(
+      (j) => j.status === 'uploading' || j.status === 'paused' || j.status === 'conflict'
+    );
     pendingTasksRef.current = [];
+    pausedPendingMapRef.current.clear();
     let hasNative = false;
     for (const j of active) {
       taskMetaMapRef.current.delete(j.localId);
+      webConflictMetaRef.current.delete(j.localId);
       if (j.source === 'native') {
         hasNative = true;
+        if (j.status === 'conflict') {
+          await nativeResolveUploadConflict({ jobId: j.localId, action: 'cancel' });
+        }
         continue;
       }
       cancelledRef.current.add(j.localId);
       pausedRef.current.delete(j.localId);
+      activeSlotIdsRef.current.delete(j.localId);
+      wakeWaitersFor(j.localId);
       lastNativeNoticeMapRef.current.delete(j.localId);
       if (j.uploadId) {
         await apiFetch(`/files/upload/${j.uploadId}`, { method: 'DELETE' }).catch(() => {});
@@ -935,7 +1396,7 @@ export function UploadProvider({ children }) {
       await nativeCancelUpload('');
     }
     setQueue((prev) => prev.filter((j) => j.status === 'done'));
-  }, []);
+  }, [wakeWaitersFor]);
 
   const clearCompleted = useCallback(() => {
     queueRef.current.forEach((j) => {
@@ -948,6 +1409,7 @@ export function UploadProvider({ children }) {
 
   const activeCount = queue.filter((j) => j.status === 'uploading' || j.status === 'paused').length;
   const failedCount = queue.filter((j) => j.status === 'error').length;
+  const conflictCount = queue.filter((j) => j.status === 'conflict').length;
 
   return (
     <UploadContext.Provider
@@ -955,6 +1417,8 @@ export function UploadProvider({ children }) {
         queue,
         activeCount,
         failedCount,
+        conflictCount,
+        maxConcurrentUploads,
         isModalOpen,
         setIsModalOpen,
         notifPermission,
@@ -965,6 +1429,8 @@ export function UploadProvider({ children }) {
         resumeJob,
         retryJob,
         retryAllFailed,
+        resolveConflict,
+        resolveAllConflicts,
         dismissJob,
         cancelJob,
         cancelAll,

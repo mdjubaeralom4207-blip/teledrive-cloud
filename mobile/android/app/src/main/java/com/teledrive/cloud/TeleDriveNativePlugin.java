@@ -56,8 +56,54 @@ public class TeleDriveNativePlugin extends Plugin {
     @PluginMethod
     public void getAppVersion(PluginCall call) {
         JSObject ret = new JSObject();
-        ret.put("versionCode", 4);
-        ret.put("versionName", "2.2");
+        ret.put("versionCode", 5);
+        ret.put("versionName", "2.3");
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void getTransferSettings(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("maxUploads", TransferPrefs.getMaxUploads(getContext()));
+        ret.put("maxDownloads", TransferPrefs.getMaxDownloads(getContext()));
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void setTransferSettings(PluginCall call) {
+        Integer maxUploads = call.getInt("maxUploads");
+        Integer maxDownloads = call.getInt("maxDownloads");
+        if (maxUploads != null) {
+            TransferPrefs.setMaxUploads(getContext(), maxUploads);
+        }
+        if (maxDownloads != null) {
+            TransferPrefs.setMaxDownloads(getContext(), maxDownloads);
+        }
+        UploadForegroundService.onConcurrencyLimitChanged();
+        DownloadForegroundService.onConcurrencyLimitChanged();
+
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        ret.put("maxUploads", TransferPrefs.getMaxUploads(getContext()));
+        ret.put("maxDownloads", TransferPrefs.getMaxDownloads(getContext()));
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void resolveNativeConflict(PluginCall call) {
+        String jobId = call.getString("jobId", "");
+        String action = call.getString("action", "cancel");
+        String newName = call.getString("newName", "");
+
+        Intent i = new Intent(getContext(), UploadForegroundService.class);
+        i.setAction(UploadForegroundService.ACTION_RESOLVE_CONFLICT);
+        i.putExtra("jobId", jobId != null ? jobId : "");
+        i.putExtra("action", action != null ? action : "cancel");
+        i.putExtra("newName", newName != null ? newName : "");
+        getContext().startService(i);
+
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
         call.resolve(ret);
     }
 

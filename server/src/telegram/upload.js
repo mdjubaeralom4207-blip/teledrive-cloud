@@ -20,12 +20,12 @@ const TG_PART_SIZE = 512 * 1024; // 512 KB per MTProto part
 const DEFAULT_HTTP_CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB (8 * 512 KB)
 const LARGE_FILE_THRESHOLD = 10 * 1024 * 1024; // 10 MB
 const MTPROTO_PART_WORKERS = 2;
-const MAX_CONCURRENT_CHUNKS = 2;
+const MAX_CONCURRENT_CHUNKS = 10;
 const MTPROTO_PART_TIMEOUT_MS = 30 * 1000;
 const MTPROTO_SEND_FILE_TIMEOUT_MS = 45 * 1000;
 const MTPROTO_ENTITY_TIMEOUT_MS = 20 * 1000;
 const MAX_INLINE_FLOOD_WAIT_SEC = 15;
-const CHUNK_SLOT_WAIT_TIMEOUT_MS = 25 * 1000;
+const CHUNK_SLOT_WAIT_TIMEOUT_MS = 45 * 1000;
 
 let activeChunkCount = 0;
 const chunkWaitQueue = [];
@@ -453,11 +453,12 @@ async function appendChunk(uploadId, chunkIndex, buffer, userId = null, signal =
         });
       }
 
-      // Upload 512 KB parts in batches of MTPROTO_PART_WORKERS (2 parallel workers)
-      for (let i = 0; i < slices.length; i += MTPROTO_PART_WORKERS) {
+      // Upload 512 KB parts in adaptive batches (2 workers when <=4 chunks active, 1 when 5-10 active)
+      const partWorkers = activeChunkCount > 4 ? 1 : MTPROTO_PART_WORKERS;
+      for (let i = 0; i < slices.length; i += partWorkers) {
         throwIfAborted(signal);
         if (job.status === 'cancelled') throw new Error('Upload was cancelled');
-        const batch = slices.slice(i, i + MTPROTO_PART_WORKERS);
+        const batch = slices.slice(i, i + partWorkers);
         await Promise.all(
           batch.map(async ({ filePart, bytes }) => {
             const reqObj = job.isLarge

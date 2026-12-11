@@ -146,3 +146,43 @@ export async function nativeRetryUpload(jobId = '') {
     return false;
   }
 }
+
+export async function nativeSetTransferSettings({ maxUploads, maxDownloads }) {
+  const plugin = getPlugin();
+  if (!plugin || typeof plugin.setTransferSettings !== 'function') return false;
+  try {
+    await plugin.setTransferSettings({ maxUploads, maxDownloads });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function nativeGetTransferSettings() {
+  const plugin = getPlugin();
+  if (!plugin || typeof plugin.getTransferSettings !== 'function') return null;
+  try {
+    const res = await plugin.getTransferSettings();
+    return {
+      maxUploads: Number(res?.maxUploads || 3),
+      maxDownloads: Number(res?.maxDownloads || 3),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function nativeResolveUploadConflict({ jobId, action, newName = '' }) {
+  const plugin = getPlugin();
+  if (!plugin || typeof plugin.resolveNativeConflict !== 'function') return false;
+  try {
+    await plugin.resolveNativeConflict({
+      jobId: jobId || '',
+      action: action || 'cancel',
+      newName: newName || '',
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}

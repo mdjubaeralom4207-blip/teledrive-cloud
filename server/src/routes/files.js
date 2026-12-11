@@ -349,28 +349,110 @@ router.post('/sync-channel', async (req, res) => {
   }
 });
 
+function computeUniqueName(rawName, existingLowerSet, isFolder = false) {
+  const clean = String(rawName || (isFolder ? 'Folder' : 'file')).trim() || (isFolder ? 'Folder' : 'file');
+  let stem = clean;
+  let ext = '';
+  if (!isFolder) {
+    const dot = clean.lastIndexOf('.');
+    if (dot > 0) {
+      stem = clean.slice(0, dot);
+      ext = clean.slice(dot);
+    }
+  }
+  let counter = 1;
+  while (counter < 10000) {
+    const candidate = `${stem} (${counter})${ext}`;
+    if (!existingLowerSet.has(candidate.toLowerCase())) {
+      existingLowerSet.add(candidate.toLowerCase());
+      return candidate;
+    }
+    counter += 1;
+  }
+  const fallback = `${stem}_${Date.now()}${ext}`;
+  existingLowerSet.add(fallback.toLowerCase());
+  return fallback;
+}
+
 // Duplicate Check before Upload
 router.post('/check-duplicates', async (req, res) => {
   try {
     const folderId = req.body?.folderId ? String(req.body.folderId) : null;
-    const names = Array.isArray(req.body?.names) ? req.body.names.map((n) => String(n).toLowerCase()) : [];
-    if (names.length === 0) return res.json({ duplicates: [] });
+    const rawNames = Array.isArray(req.body?.names) ? req.body.names.map((n) => String(n)) : [];
+    const rawFolderNames = Array.isArray(req.body?.folderNames)
+      ? req.body.folderNames.map((n) => String(n))
+      : [];
+
+    if (rawNames.length === 0 && rawFolderNames.length === 0) {
+      return res.json({ duplicates: [], duplicateFiles: [], duplicateFolders: [] });
+    }
 
     const db = getDb();
-    const resRows = await db.execute({
-      sql: folderId
-        ? 'SELECT name FROM files WHERE user_id = ? AND is_trashed = 0 AND folder_id = ?'
-        : 'SELECT name FROM files WHERE user_id = ? AND is_trashed = 0 AND folder_id IS NULL',
-      args: folderId ? [req.user.id, folderId] : [req.user.id],
-    });
-    const existingSet = new Set(resRows.rows.map((r) => String(r.name).toLowerCase()));
     const duplicates = [];
-    for (const raw of req.body.names) {
-      if (existingSet.has(String(raw).toLowerCase())) {
-        duplicates.push(raw);
+    const duplicateFiles = [];
+    const duplicateFolders = [];
+
+    if (rawNames.length > 0) {
+      const resRows = await db.execute({
+        sql: folderId
+          ? 'SELECT id, name, size FROM files WHERE user_id = ? AND is_trashed = 0 AND folder_id = ? ORDER BY created_at DESC'
+          : 'SELECT id, name, size FROM files WHERE user_id = ? AND is_trashed = 0 AND folder_id IS NULL ORDER BY created_at DESC',
+        args: folderId ? [req.user.id, folderId] : [req.user.id],
+      });
+      const existingMap = new Map();
+      const existingLowerSet = new Set();
+      for (const r of resRows.rows) {
+        const lower = String(r.name).toLowerCase();
+        existingLowerSet.add(lower);
+        if (!existingMap.has(lower)) {
+          existingMap.set(lower, r);
+        }
+      }
+      for (const raw of rawNames) {
+        const match = existingMap.get(raw.toLowerCase());
+        if (match) {
+          duplicates.push(raw);
+          duplicateFiles.push({
+            id: match.id,
+            name: raw,
+            existingName: match.name,
+            size: Number(match.size || 0),
+            suggestedName: computeUniqueName(raw, existingLowerSet, false),
+          });
+        }
       }
     }
-    res.json({ duplicates });
+
+    if (rawFolderNames.length > 0) {
+      const folderRows = await db.execute({
+        sql: folderId
+          ? 'SELECT id, name FROM folders WHERE user_id = ? AND is_trashed = 0 AND parent_id = ? ORDER BY created_at DESC'
+          : 'SELECT id, name FROM folders WHERE user_id = ? AND is_trashed = 0 AND parent_id IS NULL ORDER BY created_at DESC',
+        args: folderId ? [req.user.id, folderId] : [req.user.id],
+      });
+      const existingFolderMap = new Map();
+      const existingFolderLowerSet = new Set();
+      for (const r of folderRows.rows) {
+        const lower = String(r.name).toLowerCase();
+        existingFolderLowerSet.add(lower);
+        if (!existingFolderMap.has(lower)) {
+          existingFolderMap.set(lower, r);
+        }
+      }
+      for (const raw of rawFolderNames) {
+        const match = existingFolderMap.get(raw.toLowerCase());
+        if (match) {
+          duplicateFolders.push({
+            id: match.id,
+            name: raw,
+            existingName: match.name,
+            suggestedName: computeUniqueName(raw, existingFolderLowerSet, true),
+          });
+        }
+      }
+    }
+
+    res.json({ duplicates, duplicateFiles, duplicateFolders });
   } catch (err) {
     console.error('[CheckDuplicates] Error:', err);
     res.status(500).json({ error: 'Duplicate check failed' });

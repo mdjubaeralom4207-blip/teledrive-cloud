@@ -28,10 +28,14 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -52,14 +56,20 @@ public class DownloadForegroundService extends Service {
     private static final ConcurrentHashMap<String, DownloadJobInfo> activeJobs = new ConcurrentHashMap<>();
     private static final Set<String> pausedJobIds = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     private static final Set<String> cancelledJobIds = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
-    private static final Object pauseLock = new Object();
     private static final AtomicInteger jobIdSeq = new AtomicInteger(0);
     private static final AtomicInteger notifIdSeq = new AtomicInteger(5000);
     private static final AtomicInteger alertIdSeq = new AtomicInteger(6000);
+    private static volatile DownloadForegroundService activeInstance;
 
     private NotificationManager notifManager;
     private PowerManager.WakeLock wakeLock;
     private ExecutorService executor;
+
+    private final Object schedulerLock = new Object();
+    private final Set<String> activeSlotJobIds = new HashSet<>();
+    private final ArrayDeque<DownloadJobInfo> pendingDownloadQueue = new ArrayDeque<>();
+    private final Map<String, DownloadJobInfo> pausedQueuedJobs = new HashMap<>();
+    private final ArrayDeque<String> resumeWaitQueue = new ArrayDeque<>();
 
     private static class DownloadJobInfo {
         String jobId;
@@ -82,9 +92,52 @@ public class DownloadForegroundService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        activeInstance = this;
         notifManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        executor = Executors.newFixedThreadPool(3);
+        executor = Executors.newCachedThreadPool();
         createNotificationChannels();
+    }
+
+    public static void onConcurrencyLimitChanged() {
+        DownloadForegroundService svc = activeInstance;
+        if (svc == null) return;
+        synchronized (svc.schedulerLock) {
+            svc.dispatchPendingDownloads();
+            svc.schedulerLock.notifyAll();
+        }
+    }
+
+    private void dispatchPendingDownloads() {
+        int limit = TransferPrefs.getMaxDownloads(this);
+
+        while (activeSlotJobIds.size() < limit && !resumeWaitQueue.isEmpty()) {
+            String waitingId = resumeWaitQueue.pollFirst();
+            if (waitingId == null) continue;
+            if (cancelledJobIds.contains(waitingId) || pausedJobIds.contains(waitingId)) {
+                continue;
+            }
+            if (!activeJobs.containsKey(waitingId)) {
+                continue;
+            }
+            activeSlotJobIds.add(waitingId);
+            schedulerLock.notifyAll();
+        }
+
+        while (activeSlotJobIds.size() < limit && !pendingDownloadQueue.isEmpty()) {
+            final DownloadJobInfo job = pendingDownloadQueue.pollFirst();
+            if (job == null) continue;
+            if (cancelledJobIds.contains(job.jobId)) {
+                activeJobs.remove(job.jobId);
+                cancelledJobIds.remove(job.jobId);
+                continue;
+            }
+            if (pausedJobIds.contains(job.jobId)) {
+                pausedQueuedJobs.put(job.jobId, job);
+                continue;
+            }
+            activeSlotJobIds.add(job.jobId);
+            executor.submit(() -> runDownloadJob(job));
+        }
     }
 
     private void createNotificationChannels() {
@@ -289,10 +342,13 @@ public class DownloadForegroundService extends Service {
             job.cookies = cookies != null ? cookies : "";
 
             activeJobs.put(job.jobId, job);
-            notifManager.notify(job.notifId, buildJobNotification(job, "Starting download...", false, true));
+            notifManager.notify(job.notifId, buildJobNotification(job, "Queued for download...", false, true));
             syncForegroundState(true);
 
-            executor.submit(() -> runDownloadJob(job));
+            synchronized (schedulerLock) {
+                pendingDownloadQueue.addLast(job);
+                dispatchPendingDownloads();
+            }
         } else if (ACTION_PAUSE_DOWNLOAD.equals(action)) {
             String jobId = intent.getStringExtra("jobId");
             if (jobId != null && !jobId.isEmpty()) {
@@ -304,6 +360,21 @@ public class DownloadForegroundService extends Service {
                             buildJobNotification(job, formatStatus(job.downloadedBytes, job.totalBytes, 0), true, false)
                     );
                 }
+                synchronized (schedulerLock) {
+                    activeSlotJobIds.remove(jobId);
+                    resumeWaitQueue.remove(jobId);
+                    Iterator<DownloadJobInfo> it = pendingDownloadQueue.iterator();
+                    while (it.hasNext()) {
+                        DownloadJobInfo qj = it.next();
+                        if (qj.jobId.equals(jobId)) {
+                            it.remove();
+                            pausedQueuedJobs.put(jobId, qj);
+                            break;
+                        }
+                    }
+                    dispatchPendingDownloads();
+                    schedulerLock.notifyAll();
+                }
             }
         } else if (ACTION_RESUME_DOWNLOAD.equals(action)) {
             String jobId = intent.getStringExtra("jobId");
@@ -313,11 +384,16 @@ public class DownloadForegroundService extends Service {
                 if (job != null) {
                     notifManager.notify(
                             job.notifId,
-                            buildJobNotification(job, "Resuming download...", false, job.totalBytes <= 0)
+                            buildJobNotification(job, "Queued (resuming)...", false, job.totalBytes <= 0)
                     );
                 }
-                synchronized (pauseLock) {
-                    pauseLock.notifyAll();
+                synchronized (schedulerLock) {
+                    DownloadJobInfo pausedJob = pausedQueuedJobs.remove(jobId);
+                    if (pausedJob != null) {
+                        pendingDownloadQueue.addFirst(pausedJob);
+                    }
+                    dispatchPendingDownloads();
+                    schedulerLock.notifyAll();
                 }
             }
         } else if (ACTION_CANCEL_DOWNLOAD.equals(action)) {
@@ -333,9 +409,30 @@ public class DownloadForegroundService extends Service {
                     notifManager.cancel(job.notifId);
                 }
             }
-            synchronized (pauseLock) {
-                pauseLock.notifyAll();
+            synchronized (schedulerLock) {
+                for (String tid : targets) {
+                    activeSlotJobIds.remove(tid);
+                    resumeWaitQueue.remove(tid);
+                    boolean removedQueuedOnly = pausedQueuedJobs.remove(tid) != null;
+                    if (!removedQueuedOnly) {
+                        Iterator<DownloadJobInfo> it = pendingDownloadQueue.iterator();
+                        while (it.hasNext()) {
+                            if (it.next().jobId.equals(tid)) {
+                                it.remove();
+                                removedQueuedOnly = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (removedQueuedOnly) {
+                        activeJobs.remove(tid);
+                        cancelledJobIds.remove(tid);
+                    }
+                }
+                dispatchPendingDownloads();
+                schedulerLock.notifyAll();
             }
+            syncForegroundState(false);
         }
 
         return START_NOT_STICKY;
@@ -353,22 +450,63 @@ public class DownloadForegroundService extends Service {
                 if (cancelledJobIds.contains(job.jobId)) {
                     throw new CancelledDownloadException();
                 }
-                while (pausedJobIds.contains(job.jobId)) {
+                if (pausedJobIds.contains(job.jobId)) {
+                    synchronized (schedulerLock) {
+                        if (activeSlotJobIds.remove(job.jobId)) {
+                            dispatchPendingDownloads();
+                        }
+                        resumeWaitQueue.remove(job.jobId);
+                        schedulerLock.notifyAll();
+                    }
                     notifManager.notify(
                             job.notifId,
                             buildJobNotification(job, formatStatus(job.downloadedBytes, job.totalBytes, 0), true, false)
                     );
-                    synchronized (pauseLock) {
-                        try {
-                            pauseLock.wait(1000L);
-                        } catch (InterruptedException ie) {
-                            Thread.currentThread().interrupt();
-                            throw new CancelledDownloadException();
+                    synchronized (schedulerLock) {
+                        while (pausedJobIds.contains(job.jobId) && !cancelledJobIds.contains(job.jobId)) {
+                            try {
+                                schedulerLock.wait(1000L);
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                throw new CancelledDownloadException();
+                            }
                         }
                     }
-                    if (cancelledJobIds.contains(job.jobId)) {
-                        throw new CancelledDownloadException();
+                    continue;
+                }
+
+                boolean hasSlot;
+                synchronized (schedulerLock) {
+                    if (activeSlotJobIds.contains(job.jobId)) {
+                        hasSlot = true;
+                    } else if (activeSlotJobIds.size() < TransferPrefs.getMaxDownloads(this)) {
+                        activeSlotJobIds.add(job.jobId);
+                        hasSlot = true;
+                    } else {
+                        if (!resumeWaitQueue.contains(job.jobId)) {
+                            resumeWaitQueue.addLast(job.jobId);
+                        }
+                        hasSlot = false;
                     }
+                }
+                if (!hasSlot) {
+                    notifManager.notify(
+                            job.notifId,
+                            buildJobNotification(job, "Queued (waiting for slot)...", false, true)
+                    );
+                    synchronized (schedulerLock) {
+                        while (!activeSlotJobIds.contains(job.jobId)
+                                && !pausedJobIds.contains(job.jobId)
+                                && !cancelledJobIds.contains(job.jobId)) {
+                            try {
+                                schedulerLock.wait(1000L);
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                throw new CancelledDownloadException();
+                            }
+                        }
+                    }
+                    continue;
                 }
 
                 try {
@@ -377,7 +515,7 @@ public class DownloadForegroundService extends Service {
                         break;
                     }
                 } catch (PausedDownloadException pde) {
-                    // Loop back to paused wait state
+                    // Loop back to release slot and wait in paused state
                 }
             }
 
@@ -400,6 +538,12 @@ public class DownloadForegroundService extends Service {
             activeJobs.remove(job.jobId);
             pausedJobIds.remove(job.jobId);
             cancelledJobIds.remove(job.jobId);
+            synchronized (schedulerLock) {
+                activeSlotJobIds.remove(job.jobId);
+                resumeWaitQueue.remove(job.jobId);
+                dispatchPendingDownloads();
+                schedulerLock.notifyAll();
+            }
             syncForegroundState(false);
         }
     }
@@ -563,6 +707,10 @@ public class DownloadForegroundService extends Service {
 
     @Override
     public void onDestroy() {
+        activeInstance = null;
+        synchronized (schedulerLock) {
+            schedulerLock.notifyAll();
+        }
         releaseWakeLock();
         if (executor != null) executor.shutdownNow();
         super.onDestroy();

@@ -14,11 +14,22 @@ import {
   AlertCircle,
   RefreshCw,
   MessageSquare,
+  ArrowUpDown,
+  UploadCloud,
+  Download,
+  Minus,
+  Plus,
 } from 'lucide-react';
 import { apiFetch } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { formatBytes, getInitials } from '../utils/format';
+import {
+  getTransferSettings,
+  saveTransferSettings,
+  MIN_CONCURRENCY,
+  MAX_CONCURRENCY,
+} from '../utils/transferSettings';
 
 export default function SettingsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -61,6 +72,19 @@ export default function SettingsPage() {
 
   // Analytics state
   const [analytics, setAnalytics] = useState(null);
+
+  // Transfer concurrency state (1–10 parallel uploads & downloads)
+  const [transferSettings, setTransferSettings] = useState(() => getTransferSettings());
+
+  const updateTransferLimit = async (field, rawValue) => {
+    const next = await saveTransferSettings({
+      ...transferSettings,
+      [field]: rawValue,
+    });
+    setTransferSettings(next);
+    const label = field === 'maxUploads' ? 'Simultaneous uploads' : 'Simultaneous downloads';
+    showToast(`${label} set to ${next[field]}`, 'success', 2000);
+  };
 
   useEffect(() => {
     const t = searchParams.get('tab');
@@ -335,6 +359,7 @@ export default function SettingsPage() {
             { id: 'profile', label: 'Profile & Account', icon: User },
             { id: 'security', label: 'Security & 2FA', icon: Shield },
             { id: 'telegram', label: 'Telegram Integration', icon: Send },
+            { id: 'transfers', label: 'Transfers', icon: ArrowUpDown },
             { id: 'storage', label: 'Storage & Analytics', icon: HardDrive },
           ].map((t) => {
             const Icon = t.icon;
@@ -826,7 +851,162 @@ export default function SettingsPage() {
           </div>
         )}
 
-        {/* Tab 4: Storage & Analytics */}
+        {/* Tab 4: Transfers (Parallel Uploads & Downloads) */}
+        {tab === 'transfers' && (
+          <div className="p-5 sm:p-6 rounded-2xl bg-[#0d152a] border border-slate-800 space-y-5">
+            <div>
+              <h2 className="text-base font-bold text-white">Parallel Uploads &amp; Downloads</h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Choose how many files can upload or download at the same time (1 to 10). Pausing any
+                active file automatically starts the next one in queue.
+              </p>
+            </div>
+
+            {/* Simultaneous Uploads */}
+            <div className="p-4 rounded-xl bg-slate-900/80 border border-slate-800 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-lg bg-blue-500/15 text-blue-400 flex items-center justify-center">
+                    <UploadCloud className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <div className="text-sm font-bold text-white">Simultaneous Uploads</div>
+                    <div className="text-[11px] text-slate-400">Max files uploading together</div>
+                  </div>
+                </div>
+                <span className="px-2.5 py-1 rounded-lg bg-blue-600/20 border border-blue-500/30 text-blue-300 text-xs font-bold">
+                  {transferSettings.maxUploads} {transferSettings.maxUploads === 1 ? 'file' : 'files'}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateTransferLimit('maxUploads', Math.max(MIN_CONCURRENCY, transferSettings.maxUploads - 1))
+                  }
+                  disabled={transferSettings.maxUploads <= MIN_CONCURRENCY}
+                  className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 disabled:opacity-40 transition"
+                  aria-label="Decrease simultaneous uploads"
+                >
+                  <Minus className="w-3.5 h-3.5" />
+                </button>
+                <input
+                  type="range"
+                  min={MIN_CONCURRENCY}
+                  max={MAX_CONCURRENCY}
+                  value={transferSettings.maxUploads}
+                  onChange={(e) => updateTransferLimit('maxUploads', Number(e.target.value))}
+                  className="flex-1 accent-blue-500 cursor-pointer"
+                />
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateTransferLimit('maxUploads', Math.min(MAX_CONCURRENCY, transferSettings.maxUploads + 1))
+                  }
+                  disabled={transferSettings.maxUploads >= MAX_CONCURRENCY}
+                  className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 disabled:opacity-40 transition"
+                  aria-label="Increase simultaneous uploads"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {[1, 3, 5, 10].map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => updateTransferLimit('maxUploads', preset)}
+                    className={`px-3 py-1 rounded-lg text-xs font-semibold transition ${
+                      transferSettings.maxUploads === preset
+                        ? 'bg-blue-600 text-white'
+                        : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Simultaneous Downloads */}
+            <div className="p-4 rounded-xl bg-slate-900/80 border border-slate-800 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-lg bg-emerald-500/15 text-emerald-400 flex items-center justify-center">
+                    <Download className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <div className="text-sm font-bold text-white">Simultaneous Downloads</div>
+                    <div className="text-[11px] text-slate-400">Max files downloading together</div>
+                  </div>
+                </div>
+                <span className="px-2.5 py-1 rounded-lg bg-emerald-600/20 border border-emerald-500/30 text-emerald-300 text-xs font-bold">
+                  {transferSettings.maxDownloads} {transferSettings.maxDownloads === 1 ? 'file' : 'files'}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateTransferLimit('maxDownloads', Math.max(MIN_CONCURRENCY, transferSettings.maxDownloads - 1))
+                  }
+                  disabled={transferSettings.maxDownloads <= MIN_CONCURRENCY}
+                  className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 disabled:opacity-40 transition"
+                  aria-label="Decrease simultaneous downloads"
+                >
+                  <Minus className="w-3.5 h-3.5" />
+                </button>
+                <input
+                  type="range"
+                  min={MIN_CONCURRENCY}
+                  max={MAX_CONCURRENCY}
+                  value={transferSettings.maxDownloads}
+                  onChange={(e) => updateTransferLimit('maxDownloads', Number(e.target.value))}
+                  className="flex-1 accent-emerald-500 cursor-pointer"
+                />
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateTransferLimit('maxDownloads', Math.min(MAX_CONCURRENCY, transferSettings.maxDownloads + 1))
+                  }
+                  disabled={transferSettings.maxDownloads >= MAX_CONCURRENCY}
+                  className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 disabled:opacity-40 transition"
+                  aria-label="Increase simultaneous downloads"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {[1, 3, 5, 10].map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => updateTransferLimit('maxDownloads', preset)}
+                    className={`px-3 py-1 rounded-lg text-xs font-semibold transition ${
+                      transferSettings.maxDownloads === preset
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-amber-950/30 border border-amber-500/30 text-[11px] text-amber-200 leading-relaxed">
+              <strong>Tip:</strong> 3–5 parallel transfers give the smoothest speed. Setting uploads to
+              8–10 on huge batches may hit Telegram rate limits sooner. Pausing any item frees its slot
+              immediately for the next queued file.
+            </div>
+          </div>
+        )}
+
+        {/* Tab 5: Storage & Analytics */}
         {tab === 'storage' && (
           <div className="p-5 sm:p-6 rounded-2xl bg-[#0d152a] border border-slate-800 space-y-5">
             <div className="flex items-center justify-between">

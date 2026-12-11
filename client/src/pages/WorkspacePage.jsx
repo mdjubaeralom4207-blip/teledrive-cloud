@@ -34,6 +34,7 @@ import {
   CheckSquare,
   Square,
   X,
+  AlertTriangle,
 } from 'lucide-react';
 import Sidebar from '../components/Sidebar';
 import MobileBottomNav from '../components/MobileBottomNav';
@@ -79,7 +80,7 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
   const [searchParams, setSearchParams] = useSearchParams();
   const { user, logout } = useAuth();
   const { showToast } = useToast();
-  const { activeCount, failedCount, setIsModalOpen, isModalOpen, subscribeComplete } = useUpload();
+  const { activeCount, failedCount, conflictCount, setIsModalOpen, isModalOpen, subscribeComplete } = useUpload();
 
   const searchInputRef = useRef(null);
   const longPressTimerRef = useRef(null);
@@ -1322,16 +1323,27 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
       )}
 
       {/* Background Upload Floating Pill */}
+      {conflictCount > 0 && !isModalOpen && (
+        <button
+          onClick={() => setIsModalOpen(true)}
+          className="fixed bottom-20 lg:bottom-6 right-4 z-40 px-4 py-2.5 rounded-full bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold shadow-2xl flex items-center gap-2"
+        >
+          <AlertTriangle className="w-4 h-4" />
+          {conflictCount} {conflictCount === 1 ? 'duplicate' : 'duplicates'} paused • Rename / Replace / Cancel
+        </button>
+      )}
       {activeCount > 0 && !isModalOpen && (
         <button
           onClick={() => setIsModalOpen(true)}
-          className="fixed bottom-20 lg:bottom-6 right-4 z-40 px-4 py-2.5 rounded-full bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow-2xl flex items-center gap-2 animate-pulse"
+          className={`fixed right-4 z-40 px-4 py-2.5 rounded-full bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow-2xl flex items-center gap-2 animate-pulse ${
+            conflictCount > 0 ? 'bottom-32 lg:bottom-20' : 'bottom-20 lg:bottom-6'
+          }`}
         >
           <UploadCloud className="w-4 h-4" />
           Uploading {activeCount} {activeCount === 1 ? 'file' : 'files'}...
         </button>
       )}
-      {activeCount === 0 && failedCount > 0 && !isModalOpen && (
+      {activeCount === 0 && conflictCount === 0 && failedCount > 0 && !isModalOpen && (
         <button
           onClick={() => setIsModalOpen(true)}
           className="fixed bottom-20 lg:bottom-6 right-4 z-40 px-4 py-2.5 rounded-full bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold shadow-2xl flex items-center gap-2"

@@ -32,10 +32,12 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -44,6 +46,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class UploadForegroundService extends Service {
@@ -63,23 +66,26 @@ public class UploadForegroundService extends Service {
     public static final String ACTION_RESUME_UPLOAD = "com.teledrive.cloud.RESUME_UPLOAD";
     public static final String ACTION_CANCEL_UPLOAD = "com.teledrive.cloud.CANCEL_UPLOAD";
     public static final String ACTION_RETRY_UPLOAD = "com.teledrive.cloud.RETRY_UPLOAD";
+    public static final String ACTION_RESOLVE_CONFLICT = "com.teledrive.cloud.RESOLVE_CONFLICT";
 
     private static final int NOTIF_ID_SUMMARY = 1001;
     private static final int CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB (4 * 512 KB aligned to Telegram MTProto)
 
     private static final ConcurrentHashMap<String, JSONObject> activeNativeJobs = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, RetrySpec> retryableNativeJobs = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, ConflictDecision> conflictDecisions = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, PendingFolderConflict> pendingFolderConflicts = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, JSONObject> activeWebJobs = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Integer> jobNotifIds = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Long> recentUriUploads = new ConcurrentHashMap<>();
     private static final long SHARE_DEDUP_WINDOW_MS = 15000L;
     private static final Set<String> pausedJobIds = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     private static final Set<String> cancelledJobIds = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
-    private static final Object pauseLock = new Object();
     private static final Object notifIdLock = new Object();
     private static final AtomicInteger jobIdSeq = new AtomicInteger(0);
     private static final AtomicInteger notifIdSeq = new AtomicInteger(3000);
     private static volatile boolean globalCancelRequested = false;
+    private static volatile UploadForegroundService activeInstance;
 
     private NotificationManager notifManager;
     private PowerManager.WakeLock wakeLock;
@@ -87,6 +93,12 @@ public class UploadForegroundService extends Service {
     private ExecutorService scanExecutor;
     private final AtomicInteger pendingNativeJobs = new AtomicInteger(0);
     private final AtomicInteger alertIdSeq = new AtomicInteger(2000);
+
+    private final Object schedulerLock = new Object();
+    private final Set<String> activeSlotJobIds = new HashSet<>();
+    private final ArrayDeque<QueuedUploadTask> pendingUploadQueue = new ArrayDeque<>();
+    private final Map<String, QueuedUploadTask> pausedQueuedTasks = new HashMap<>();
+    private final ArrayDeque<String> resumeWaitQueue = new ArrayDeque<>();
 
     public static JSONArray getActiveJobsJson() {
         JSONArray arr = new JSONArray();
@@ -165,13 +177,161 @@ public class UploadForegroundService extends Service {
         }
     }
 
+    private static class ConflictDecision {
+        final String action;
+        final String newName;
+
+        ConflictDecision(String action, String newName) {
+            this.action = action != null ? action : "cancel";
+            this.newName = newName != null ? newName : "";
+        }
+    }
+
+    private static class PendingFolderConflict {
+        final Uri treeUri;
+        final String parentFolderId;
+        final String safeRootName;
+        final String existingFolderId;
+        final String cookies;
+        final String baseUrl;
+
+        PendingFolderConflict(Uri treeUri, String parentFolderId, String safeRootName, String existingFolderId, String cookies, String baseUrl) {
+            this.treeUri = treeUri;
+            this.parentFolderId = parentFolderId;
+            this.safeRootName = safeRootName;
+            this.existingFolderId = existingFolderId;
+            this.cookies = cookies;
+            this.baseUrl = baseUrl;
+        }
+    }
+
+    private interface TaskFinishCallback {
+        void onFinish(boolean ok);
+    }
+
+    private static class QueuedUploadTask {
+        final String jobId;
+        final Uri uri;
+        final String folderId;
+        final String cookies;
+        final String baseUrl;
+        final MetaInfo meta;
+        final String displayPath;
+        final boolean suppressDoneAlert;
+        final boolean checkDuplicate;
+        final TaskFinishCallback callback;
+        final AtomicBoolean finished = new AtomicBoolean(false);
+
+        QueuedUploadTask(
+                String jobId,
+                Uri uri,
+                String folderId,
+                String cookies,
+                String baseUrl,
+                MetaInfo meta,
+                String displayPath,
+                boolean suppressDoneAlert,
+                boolean checkDuplicate,
+                TaskFinishCallback callback
+        ) {
+            this.jobId = jobId;
+            this.uri = uri;
+            this.folderId = folderId;
+            this.cookies = cookies;
+            this.baseUrl = baseUrl;
+            this.meta = meta;
+            this.displayPath = displayPath;
+            this.suppressDoneAlert = suppressDoneAlert;
+            this.checkDuplicate = checkDuplicate;
+            this.callback = callback;
+        }
+
+        void finishOnce(boolean ok) {
+            if (finished.compareAndSet(false, true) && callback != null) {
+                callback.onFinish(ok);
+            }
+        }
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
+        activeInstance = this;
         notifManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        executor = Executors.newFixedThreadPool(1);
+        executor = Executors.newCachedThreadPool();
         scanExecutor = Executors.newSingleThreadExecutor();
         createNotificationChannels();
+    }
+
+    public static void onConcurrencyLimitChanged() {
+        UploadForegroundService svc = activeInstance;
+        if (svc == null) return;
+        synchronized (svc.schedulerLock) {
+            svc.dispatchPendingUploads();
+            svc.schedulerLock.notifyAll();
+        }
+    }
+
+    private void enqueueNativeUploadTask(QueuedUploadTask task) {
+        synchronized (schedulerLock) {
+            pendingUploadQueue.addLast(task);
+            dispatchPendingUploads();
+        }
+    }
+
+    private void dispatchPendingUploads() {
+        int limit = TransferPrefs.getMaxUploads(this);
+
+        while (activeSlotJobIds.size() < limit && !resumeWaitQueue.isEmpty()) {
+            String waitingId = resumeWaitQueue.pollFirst();
+            if (waitingId == null) continue;
+            if (globalCancelRequested || cancelledJobIds.contains(waitingId) || pausedJobIds.contains(waitingId)) {
+                continue;
+            }
+            if (!activeNativeJobs.containsKey(waitingId)) {
+                continue;
+            }
+            activeSlotJobIds.add(waitingId);
+            schedulerLock.notifyAll();
+        }
+
+        while (activeSlotJobIds.size() < limit && !pendingUploadQueue.isEmpty()) {
+            final QueuedUploadTask task = pendingUploadQueue.pollFirst();
+            if (task == null) continue;
+            if (globalCancelRequested || cancelledJobIds.contains(task.jobId)) {
+                task.finishOnce(false);
+                continue;
+            }
+            if (pausedJobIds.contains(task.jobId)) {
+                pausedQueuedTasks.put(task.jobId, task);
+                continue;
+            }
+            activeSlotJobIds.add(task.jobId);
+            executor.submit(() -> {
+                boolean ok = false;
+                try {
+                    ok = uploadUriInBackground(
+                            task.jobId,
+                            task.uri,
+                            task.folderId,
+                            task.cookies,
+                            task.baseUrl,
+                            task.meta,
+                            task.displayPath,
+                            task.suppressDoneAlert,
+                            task.checkDuplicate
+                    );
+                } finally {
+                    synchronized (schedulerLock) {
+                        activeSlotJobIds.remove(task.jobId);
+                        resumeWaitQueue.remove(task.jobId);
+                        dispatchPendingUploads();
+                        schedulerLock.notifyAll();
+                    }
+                    task.finishOnce(ok);
+                }
+            });
+        }
     }
 
     private void createNotificationChannels() {
@@ -523,8 +683,11 @@ public class UploadForegroundService extends Service {
                     ? (activeNativeJobs.containsKey(targetJobId) ? Collections.singleton(targetJobId) : Collections.<String>emptySet())
                     : new HashSet<>(activeNativeJobs.keySet());
             for (String nidKey : nativeTargets) {
-                pausedJobIds.add(nidKey);
                 JSONObject job = activeNativeJobs.get(nidKey);
+                if (job != null && "conflict".equals(job.optString("status", ""))) {
+                    continue;
+                }
+                pausedJobIds.add(nidKey);
                 if (job != null) {
                     try {
                         job.put("status", "paused");
@@ -542,6 +705,23 @@ public class UploadForegroundService extends Service {
                     } catch (Exception ignored) {
                     }
                 }
+            }
+            synchronized (schedulerLock) {
+                for (String nidKey : nativeTargets) {
+                    activeSlotJobIds.remove(nidKey);
+                    resumeWaitQueue.remove(nidKey);
+                    Iterator<QueuedUploadTask> it = pendingUploadQueue.iterator();
+                    while (it.hasNext()) {
+                        QueuedUploadTask qt = it.next();
+                        if (qt.jobId.equals(nidKey)) {
+                            it.remove();
+                            pausedQueuedTasks.put(nidKey, qt);
+                            break;
+                        }
+                    }
+                }
+                dispatchPendingUploads();
+                schedulerLock.notifyAll();
             }
         } else if (ACTION_RESUME_UPLOAD.equals(action)) {
             String targetJobId = intent.getStringExtra("jobId");
@@ -568,8 +748,11 @@ public class UploadForegroundService extends Service {
                     ? (activeNativeJobs.containsKey(targetJobId) ? Collections.singleton(targetJobId) : Collections.<String>emptySet())
                     : new HashSet<>(activeNativeJobs.keySet());
             for (String nidKey : nativeTargets) {
-                pausedJobIds.remove(nidKey);
                 JSONObject job = activeNativeJobs.get(nidKey);
+                if (job != null && "conflict".equals(job.optString("status", ""))) {
+                    continue;
+                }
+                pausedJobIds.remove(nidKey);
                 if (job != null) {
                     try {
                         job.put("status", "uploading");
@@ -588,8 +771,83 @@ public class UploadForegroundService extends Service {
                     }
                 }
             }
-            synchronized (pauseLock) {
-                pauseLock.notifyAll();
+            synchronized (schedulerLock) {
+                for (String nidKey : nativeTargets) {
+                    QueuedUploadTask pausedTask = pausedQueuedTasks.remove(nidKey);
+                    if (pausedTask != null) {
+                        pendingUploadQueue.addFirst(pausedTask);
+                    }
+                }
+                dispatchPendingUploads();
+                schedulerLock.notifyAll();
+            }
+        } else if (ACTION_RESOLVE_CONFLICT.equals(action)) {
+            String targetJobId = intent.getStringExtra("jobId");
+            String decisionAction = intent.getStringExtra("action");
+            String newName = intent.getStringExtra("newName");
+            if (targetJobId == null || targetJobId.isEmpty()) {
+                return START_NOT_STICKY;
+            }
+            if (decisionAction == null || decisionAction.isEmpty()) {
+                decisionAction = "cancel";
+            }
+
+            PendingFolderConflict pfc = pendingFolderConflicts.remove(targetJobId);
+            if (pfc != null) {
+                removeJobNotification(targetJobId);
+                activeNativeJobs.remove(targetJobId);
+                if ("cancel".equals(decisionAction)) {
+                    JSONObject cancelledObj = new JSONObject();
+                    try {
+                        cancelledObj.put("localId", targetJobId);
+                        cancelledObj.put("status", "cancelled");
+                        broadcastProgress(cancelledObj);
+                    } catch (Exception ignored) {
+                    }
+                    syncForegroundState(false);
+                    return START_NOT_STICKY;
+                }
+
+                String resolvedRootName = "rename".equals(decisionAction) && newName != null && !newName.trim().isEmpty()
+                        ? newName.trim().replaceAll("[\\\\/:*?\"<>|]", "_")
+                        : pfc.safeRootName;
+                if (resolvedRootName.isEmpty()) resolvedRootName = pfc.safeRootName;
+                final String finalRootName = resolvedRootName;
+                final boolean doReplace = "replace".equals(decisionAction);
+                pendingNativeJobs.incrementAndGet();
+                syncForegroundState(true);
+                scanExecutor.submit(() -> {
+                    try {
+                        if (doReplace && pfc.existingFolderId != null && !pfc.existingFolderId.isEmpty()) {
+                            deleteWithRetry(pfc.baseUrl + "/api/folders/" + pfc.existingFolderId, pfc.cookies);
+                        }
+                        runFolderUploadScan(
+                                pfc.treeUri,
+                                pfc.parentFolderId,
+                                finalRootName,
+                                pfc.cookies,
+                                pfc.baseUrl,
+                                true
+                        );
+                    } catch (Exception e) {
+                        postAlertNotification(
+                                "Folder Upload Failed",
+                                finalRootName + ": " + (e.getMessage() != null ? e.getMessage() : "Error")
+                        );
+                    } finally {
+                        pendingNativeJobs.decrementAndGet();
+                        syncForegroundState(false);
+                    }
+                });
+                return START_NOT_STICKY;
+            }
+
+            conflictDecisions.put(targetJobId, new ConflictDecision(decisionAction, newName));
+            if ("cancel".equals(decisionAction)) {
+                cancelledJobIds.add(targetJobId);
+            }
+            synchronized (schedulerLock) {
+                schedulerLock.notifyAll();
             }
         } else if (ACTION_CANCEL_UPLOAD.equals(action)) {
             String targetJobId = intent.getStringExtra("jobId");
@@ -597,8 +855,29 @@ public class UploadForegroundService extends Service {
                 pausedJobIds.remove(targetJobId);
                 cancelledJobIds.add(targetJobId);
                 retryableNativeJobs.remove(targetJobId);
-                synchronized (pauseLock) {
-                    pauseLock.notifyAll();
+                pendingFolderConflicts.remove(targetJobId);
+                conflictDecisions.put(targetJobId, new ConflictDecision("cancel", ""));
+                QueuedUploadTask queuedRemoved = null;
+                synchronized (schedulerLock) {
+                    activeSlotJobIds.remove(targetJobId);
+                    resumeWaitQueue.remove(targetJobId);
+                    queuedRemoved = pausedQueuedTasks.remove(targetJobId);
+                    if (queuedRemoved == null) {
+                        Iterator<QueuedUploadTask> it = pendingUploadQueue.iterator();
+                        while (it.hasNext()) {
+                            QueuedUploadTask qt = it.next();
+                            if (qt.jobId.equals(targetJobId)) {
+                                it.remove();
+                                queuedRemoved = qt;
+                                break;
+                            }
+                        }
+                    }
+                    dispatchPendingUploads();
+                    schedulerLock.notifyAll();
+                }
+                if (queuedRemoved != null) {
+                    queuedRemoved.finishOnce(false);
                 }
                 if (activeWebJobs.containsKey(targetJobId)) {
                     activeWebJobs.remove(targetJobId);
@@ -624,8 +903,21 @@ public class UploadForegroundService extends Service {
                 globalCancelRequested = true;
                 pausedJobIds.clear();
                 retryableNativeJobs.clear();
-                synchronized (pauseLock) {
-                    pauseLock.notifyAll();
+                pendingFolderConflicts.clear();
+                ArrayList<QueuedUploadTask> cancelledQueued = new ArrayList<>();
+                synchronized (schedulerLock) {
+                    activeSlotJobIds.clear();
+                    resumeWaitQueue.clear();
+                    cancelledQueued.addAll(pausedQueuedTasks.values());
+                    pausedQueuedTasks.clear();
+                    while (!pendingUploadQueue.isEmpty()) {
+                        cancelledQueued.add(pendingUploadQueue.pollFirst());
+                    }
+                    schedulerLock.notifyAll();
+                }
+                for (QueuedUploadTask qt : cancelledQueued) {
+                    cancelledJobIds.add(qt.jobId);
+                    qt.finishOnce(false);
                 }
                 for (String wid : new ArrayList<>(activeWebJobs.keySet())) {
                     activeWebJobs.remove(wid);
@@ -634,6 +926,7 @@ public class UploadForegroundService extends Service {
                 }
                 for (String jid : new ArrayList<>(activeNativeJobs.keySet())) {
                     cancelledJobIds.add(jid);
+                    conflictDecisions.put(jid, new ConflictDecision("cancel", ""));
                     JSONObject existing = activeNativeJobs.get(jid);
                     if (existing != null) {
                         updateNativeJobState(
@@ -648,6 +941,9 @@ public class UploadForegroundService extends Service {
                                 "Cancelled by user"
                         );
                     }
+                }
+                synchronized (schedulerLock) {
+                    schedulerLock.notifyAll();
                 }
                 syncForegroundState(false);
             }
@@ -680,6 +976,7 @@ public class UploadForegroundService extends Service {
                 RetrySpec spec = entry.getValue();
                 cancelledJobIds.remove(jid);
                 pausedJobIds.remove(jid);
+                conflictDecisions.remove(jid);
                 updateNativeJobState(
                         jid,
                         spec.meta.name,
@@ -698,23 +995,21 @@ public class UploadForegroundService extends Service {
             for (Map.Entry<String, RetrySpec> entry : toRetry) {
                 final String jid = entry.getKey();
                 final RetrySpec spec = entry.getValue();
-                executor.submit(() -> {
-                    try {
-                        uploadUriInBackground(
-                                jid,
-                                spec.uri,
-                                spec.folderId,
-                                spec.cookies,
-                                spec.baseUrl,
-                                spec.meta,
-                                spec.displayPath,
-                                false
-                        );
-                    } finally {
-                        pendingNativeJobs.decrementAndGet();
-                        syncForegroundState(false);
-                    }
-                });
+                enqueueNativeUploadTask(new QueuedUploadTask(
+                        jid,
+                        spec.uri,
+                        spec.folderId,
+                        spec.cookies,
+                        spec.baseUrl,
+                        spec.meta,
+                        spec.displayPath,
+                        false,
+                        false,
+                        ok -> {
+                            pendingNativeJobs.decrementAndGet();
+                            syncForegroundState(false);
+                        }
+                ));
             }
         } else if (ACTION_NATIVE_UPLOAD.equals(action)) {
             ArrayList<Uri> uris = intent.getParcelableArrayListExtra("uris");
@@ -766,17 +1061,19 @@ public class UploadForegroundService extends Service {
             for (Uri uri : uniqueUris) {
                 final String jobId = "native_" + System.currentTimeMillis() + "_" + jobIdSeq.incrementAndGet();
                 MetaInfo preMeta = readUriMetadata(uri);
-                int nid = getOrCreateNotifId(jobId);
                 updateNativeJobState(jobId, preMeta.name, preMeta.size, 0, 0, 0, "queued", folderId, null);
-                notifManager.notify(nid, buildJobNotification(
-                        jobId,
-                        nid,
-                        "Uploading " + preMeta.name,
-                        "Queued for upload...",
-                        0,
-                        true,
-                        false
-                ));
+                if (uniqueUris.size() <= 10) {
+                    int nid = getOrCreateNotifId(jobId);
+                    notifManager.notify(nid, buildJobNotification(
+                            jobId,
+                            nid,
+                            "Uploading " + preMeta.name,
+                            "Queued for upload...",
+                            0,
+                            true,
+                            false
+                    ));
+                }
                 createdJobIds.add(jobId);
                 createdMetas.add(preMeta);
             }
@@ -787,14 +1084,21 @@ public class UploadForegroundService extends Service {
                 final Uri uri = uniqueUris.get(idx);
                 final String jobId = createdJobIds.get(idx);
                 final MetaInfo preMeta = createdMetas.get(idx);
-                executor.submit(() -> {
-                    try {
-                        uploadUriInBackground(jobId, uri, folderId, cookies, finalBaseUrl, preMeta);
-                    } finally {
-                        pendingNativeJobs.decrementAndGet();
-                        syncForegroundState(false);
-                    }
-                });
+                enqueueNativeUploadTask(new QueuedUploadTask(
+                        jobId,
+                        uri,
+                        folderId,
+                        cookies,
+                        finalBaseUrl,
+                        preMeta,
+                        preMeta.name,
+                        false,
+                        true,
+                        ok -> {
+                            pendingNativeJobs.decrementAndGet();
+                            syncForegroundState(false);
+                        }
+                ));
             }
         } else if (ACTION_NATIVE_FOLDER_UPLOAD.equals(action)) {
             final Uri treeUri = intent.getParcelableExtra("treeUri");
@@ -820,112 +1124,7 @@ public class UploadForegroundService extends Service {
 
             scanExecutor.submit(() -> {
                 try {
-                    ContentResolver cr = getContentResolver();
-                    String treeDocId = DocumentsContract.getTreeDocumentId(treeUri);
-                    List<FolderFileEntry> foundFiles = new ArrayList<>();
-                    Set<String> foundDirs = new LinkedHashSet<>();
-                    scanTreeRecursive(cr, treeUri, treeDocId, "", foundFiles, foundDirs, 0);
-
-                    if (globalCancelRequested) {
-                        return;
-                    }
-
-                    String remoteRootId = createRemoteFolder(finalBaseUrl, safeRootName, parentFolderId, cookies);
-                    Map<String, String> folderCache = new HashMap<>();
-                    folderCache.put("", remoteRootId);
-                    for (String subDir : foundDirs) {
-                        if (globalCancelRequested) return;
-                        getOrCreateRemoteFolderPath(finalBaseUrl, subDir, remoteRootId, folderCache, cookies);
-                    }
-
-                    Intent folderDoneBroadcast = new Intent(ACTION_BROADCAST_DONE);
-                    folderDoneBroadcast.setPackage(getPackageName());
-                    sendBroadcast(folderDoneBroadcast);
-
-                    if (foundFiles.isEmpty()) {
-                        postAlertNotification("Folder Created ✓", safeRootName + " created (0 files inside)");
-                        return;
-                    }
-
-                    final boolean suppressPerFileAlert = foundFiles.size() > 3;
-                    final AtomicInteger remainingFiles = new AtomicInteger(foundFiles.size());
-                    final AtomicInteger failedFiles = new AtomicInteger(0);
-
-                    pendingNativeJobs.addAndGet(foundFiles.size());
-
-                    ArrayList<String> targetFolderIds = new ArrayList<>(foundFiles.size());
-                    ArrayList<String> createdJobIds = new ArrayList<>(foundFiles.size());
-                    ArrayList<String> displayPaths = new ArrayList<>(foundFiles.size());
-
-                    for (FolderFileEntry entry : foundFiles) {
-                        String targetFolderId = getOrCreateRemoteFolderPath(
-                                finalBaseUrl,
-                                entry.relDirPath,
-                                remoteRootId,
-                                folderCache,
-                                cookies
-                        );
-                        String jobId = "native_" + System.currentTimeMillis() + "_" + jobIdSeq.incrementAndGet();
-                        String fullDisplayPath = safeRootName + "/" + entry.displayPath;
-                        targetFolderIds.add(targetFolderId);
-                        createdJobIds.add(jobId);
-                        displayPaths.add(fullDisplayPath);
-                        updateNativeJobState(
-                                jobId,
-                                entry.meta.name,
-                                fullDisplayPath,
-                                entry.meta.size,
-                                0,
-                                0,
-                                0,
-                                "queued",
-                                targetFolderId,
-                                null
-                        );
-                    }
-                    syncForegroundState(false);
-
-                    for (int idx = 0; idx < foundFiles.size(); idx++) {
-                        final FolderFileEntry entry = foundFiles.get(idx);
-                        final String targetFolderId = targetFolderIds.get(idx);
-                        final String jobId = createdJobIds.get(idx);
-                        final String fullDisplayPath = displayPaths.get(idx);
-                        executor.submit(() -> {
-                            try {
-                                boolean ok = uploadUriInBackground(
-                                        jobId,
-                                        entry.uri,
-                                        targetFolderId,
-                                        cookies,
-                                        finalBaseUrl,
-                                        entry.meta,
-                                        fullDisplayPath,
-                                        suppressPerFileAlert
-                                );
-                                if (!ok) {
-                                    failedFiles.incrementAndGet();
-                                }
-                                if (remainingFiles.decrementAndGet() == 0 && suppressPerFileAlert) {
-                                    int failCount = failedFiles.get();
-                                    int okCount = foundFiles.size() - failCount;
-                                    if (failCount == 0) {
-                                        postAlertNotification(
-                                                "Folder Upload Complete ✓",
-                                                safeRootName + " (" + okCount + " files saved)"
-                                        );
-                                    } else {
-                                        postAlertNotification(
-                                                "Folder Upload Finished",
-                                                safeRootName + ": " + okCount + " uploaded, " + failCount + " failed"
-                                        );
-                                    }
-                                }
-                            } finally {
-                                pendingNativeJobs.decrementAndGet();
-                                syncForegroundState(false);
-                            }
-                        });
-                    }
+                    runFolderUploadScan(treeUri, parentFolderId, safeRootName, cookies, finalBaseUrl, false);
                 } catch (Exception e) {
                     postAlertNotification(
                             "Folder Upload Failed",
@@ -939,6 +1138,161 @@ public class UploadForegroundService extends Service {
         }
 
         return START_NOT_STICKY;
+    }
+
+    private void runFolderUploadScan(
+            Uri treeUri,
+            String parentFolderId,
+            String safeRootName,
+            String cookies,
+            String finalBaseUrl,
+            boolean skipRootDuplicateCheck
+    ) throws Exception {
+        if (!skipRootDuplicateCheck) {
+            try {
+                JSONObject dupReq = new JSONObject();
+                if (parentFolderId != null && !parentFolderId.isEmpty()) {
+                    dupReq.put("folderId", parentFolderId);
+                }
+                JSONArray folderNames = new JSONArray();
+                folderNames.put(safeRootName);
+                dupReq.put("folderNames", folderNames);
+                JSONObject dupRes = postJsonWithRetry(finalBaseUrl + "/api/files/check-duplicates", dupReq.toString(), cookies);
+                JSONArray dupFolders = dupRes.optJSONArray("duplicateFolders");
+                if (dupFolders != null && dupFolders.length() > 0) {
+                    JSONObject first = dupFolders.getJSONObject(0);
+                    String existingId = first.optString("id", "");
+                    String suggestedName = first.optString("suggestedName", safeRootName + " (1)");
+                    String conflictJobId = "native_folder_" + System.currentTimeMillis() + "_" + jobIdSeq.incrementAndGet();
+                    pendingFolderConflicts.put(
+                            conflictJobId,
+                            new PendingFolderConflict(treeUri, parentFolderId, safeRootName, existingId, cookies, finalBaseUrl)
+                    );
+                    updateNativeConflictJobState(
+                            conflictJobId,
+                            safeRootName,
+                            safeRootName + "/",
+                            0L,
+                            parentFolderId,
+                            "folder",
+                            existingId,
+                            suggestedName,
+                            0L
+                    );
+                    postAlertNotification(
+                            "Duplicate Folder: " + safeRootName,
+                            "Folder upload paused — open app to Rename, Replace or Cancel"
+                    );
+                    return;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        ContentResolver cr = getContentResolver();
+        String treeDocId = DocumentsContract.getTreeDocumentId(treeUri);
+        List<FolderFileEntry> foundFiles = new ArrayList<>();
+        Set<String> foundDirs = new LinkedHashSet<>();
+        scanTreeRecursive(cr, treeUri, treeDocId, "", foundFiles, foundDirs, 0);
+
+        if (globalCancelRequested) {
+            return;
+        }
+
+        String remoteRootId = createRemoteFolder(finalBaseUrl, safeRootName, parentFolderId, cookies);
+        Map<String, String> folderCache = new HashMap<>();
+        folderCache.put("", remoteRootId);
+        for (String subDir : foundDirs) {
+            if (globalCancelRequested) return;
+            getOrCreateRemoteFolderPath(finalBaseUrl, subDir, remoteRootId, folderCache, cookies);
+        }
+
+        Intent folderDoneBroadcast = new Intent(ACTION_BROADCAST_DONE);
+        folderDoneBroadcast.setPackage(getPackageName());
+        sendBroadcast(folderDoneBroadcast);
+
+        if (foundFiles.isEmpty()) {
+            postAlertNotification("Folder Created ✓", safeRootName + " created (0 files inside)");
+            return;
+        }
+
+        final boolean suppressPerFileAlert = foundFiles.size() > 3;
+        final AtomicInteger remainingFiles = new AtomicInteger(foundFiles.size());
+        final AtomicInteger failedFiles = new AtomicInteger(0);
+
+        pendingNativeJobs.addAndGet(foundFiles.size());
+
+        ArrayList<String> targetFolderIds = new ArrayList<>(foundFiles.size());
+        ArrayList<String> createdJobIds = new ArrayList<>(foundFiles.size());
+        ArrayList<String> displayPaths = new ArrayList<>(foundFiles.size());
+
+        for (FolderFileEntry entry : foundFiles) {
+            String targetFolderId = getOrCreateRemoteFolderPath(
+                    finalBaseUrl,
+                    entry.relDirPath,
+                    remoteRootId,
+                    folderCache,
+                    cookies
+            );
+            String jobId = "native_" + System.currentTimeMillis() + "_" + jobIdSeq.incrementAndGet();
+            String fullDisplayPath = safeRootName + "/" + entry.displayPath;
+            targetFolderIds.add(targetFolderId);
+            createdJobIds.add(jobId);
+            displayPaths.add(fullDisplayPath);
+            updateNativeJobState(
+                    jobId,
+                    entry.meta.name,
+                    fullDisplayPath,
+                    entry.meta.size,
+                    0,
+                    0,
+                    0,
+                    "queued",
+                    targetFolderId,
+                    null
+            );
+        }
+        syncForegroundState(false);
+
+        for (int idx = 0; idx < foundFiles.size(); idx++) {
+            final FolderFileEntry entry = foundFiles.get(idx);
+            final String targetFolderId = targetFolderIds.get(idx);
+            final String jobId = createdJobIds.get(idx);
+            final String fullDisplayPath = displayPaths.get(idx);
+            enqueueNativeUploadTask(new QueuedUploadTask(
+                    jobId,
+                    entry.uri,
+                    targetFolderId,
+                    cookies,
+                    finalBaseUrl,
+                    entry.meta,
+                    fullDisplayPath,
+                    suppressPerFileAlert,
+                    true,
+                    ok -> {
+                        if (!ok) {
+                            failedFiles.incrementAndGet();
+                        }
+                        if (remainingFiles.decrementAndGet() == 0 && suppressPerFileAlert) {
+                            int failCount = failedFiles.get();
+                            int okCount = foundFiles.size() - failCount;
+                            if (failCount == 0) {
+                                postAlertNotification(
+                                        "Folder Upload Complete ✓",
+                                        safeRootName + " (" + okCount + " files saved)"
+                                );
+                            } else {
+                                postAlertNotification(
+                                        "Folder Upload Finished",
+                                        safeRootName + ": " + okCount + " uploaded, " + failCount + " failed"
+                                );
+                            }
+                        }
+                        pendingNativeJobs.decrementAndGet();
+                        syncForegroundState(false);
+                    }
+            ));
+        }
     }
 
     private static class FolderFileEntry {
@@ -1082,6 +1436,44 @@ public class UploadForegroundService extends Service {
         return info;
     }
 
+    private void updateNativeConflictJobState(
+            String jobId,
+            String name,
+            String displayPath,
+            long size,
+            String folderId,
+            String conflictType,
+            String existingId,
+            String suggestedName,
+            long existingSize
+    ) {
+        JSONObject obj = new JSONObject();
+        try {
+            obj.put("localId", jobId);
+            obj.put("name", name);
+            obj.put("displayPath", (displayPath != null && !displayPath.isEmpty()) ? displayPath : name);
+            obj.put("size", Math.max(0L, size));
+            obj.put("uploadedBytes", 0);
+            obj.put("progress", 0);
+            obj.put("speedBps", 0);
+            obj.put("status", "conflict");
+            obj.put("folderId", folderId != null && !folderId.isEmpty() ? folderId : JSONObject.NULL);
+            obj.put("source", "native");
+            obj.put("conflictType", conflictType);
+            obj.put("existingId", existingId != null ? existingId : "");
+            obj.put("existingName", name);
+            obj.put("suggestedName", suggestedName != null && !suggestedName.isEmpty() ? suggestedName : name);
+            obj.put("existingSize", Math.max(0L, existingSize));
+            obj.put("error", "folder".equals(conflictType)
+                    ? "Duplicate folder detected — Choose action"
+                    : "Duplicate file detected — Choose action");
+            activeNativeJobs.put(jobId, obj);
+            removeJobNotification(jobId);
+            broadcastProgress(obj);
+        } catch (Exception ignored) {
+        }
+    }
+
     private void waitIfPausedOrThrowCancelled(
             String jobId,
             String fileName,
@@ -1096,28 +1488,69 @@ public class UploadForegroundService extends Service {
             throw new CancelledUploadException();
         }
         int nid = getOrCreateNotifId(jobId);
-        while (pausedJobIds.contains(jobId)) {
-            updateNativeJobState(jobId, fileName, displayPath, fileSize, uploadedBytes, pct, 0, "paused", folderId, null);
-            notifManager.notify(
-                    nid,
-                    buildJobNotification(jobId, nid, "Uploading " + fileName, statusText, pct, false, true)
-            );
-            synchronized (pauseLock) {
-                try {
-                    pauseLock.wait(1000L);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    throw new CancelledUploadException();
-                }
-            }
+        while (true) {
             if (globalCancelRequested || cancelledJobIds.contains(jobId)) {
                 throw new CancelledUploadException();
             }
-        }
-    }
+            if (pausedJobIds.contains(jobId)) {
+                synchronized (schedulerLock) {
+                    if (activeSlotJobIds.remove(jobId)) {
+                        dispatchPendingUploads();
+                    }
+                    resumeWaitQueue.remove(jobId);
+                    schedulerLock.notifyAll();
+                }
+                updateNativeJobState(jobId, fileName, displayPath, fileSize, uploadedBytes, pct, 0, "paused", folderId, null);
+                notifManager.notify(
+                        nid,
+                        buildJobNotification(jobId, nid, "Uploading " + fileName, statusText, pct, false, true)
+                );
+                synchronized (schedulerLock) {
+                    while (pausedJobIds.contains(jobId) && !globalCancelRequested && !cancelledJobIds.contains(jobId)) {
+                        try {
+                            schedulerLock.wait(1000L);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            throw new CancelledUploadException();
+                        }
+                    }
+                }
+                continue;
+            }
 
-    private void uploadUriInBackground(String jobId, Uri uri, String folderId, String cookies, String baseUrl, MetaInfo meta) {
-        uploadUriInBackground(jobId, uri, folderId, cookies, baseUrl, meta, meta.name, false);
+            synchronized (schedulerLock) {
+                if (activeSlotJobIds.contains(jobId)) {
+                    return;
+                }
+                int limit = TransferPrefs.getMaxUploads(this);
+                if (activeSlotJobIds.size() < limit) {
+                    activeSlotJobIds.add(jobId);
+                    return;
+                }
+                if (!resumeWaitQueue.contains(jobId)) {
+                    resumeWaitQueue.addLast(jobId);
+                }
+            }
+
+            updateNativeJobState(jobId, fileName, displayPath, fileSize, uploadedBytes, pct, 0, "queued", folderId, null);
+            notifManager.notify(
+                    nid,
+                    buildJobNotification(jobId, nid, "Uploading " + fileName, "Queued (waiting for slot)...", pct, true, false)
+            );
+            synchronized (schedulerLock) {
+                while (!activeSlotJobIds.contains(jobId)
+                        && !pausedJobIds.contains(jobId)
+                        && !globalCancelRequested
+                        && !cancelledJobIds.contains(jobId)) {
+                    try {
+                        schedulerLock.wait(1000L);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw new CancelledUploadException();
+                    }
+                }
+            }
+        }
     }
 
     private boolean uploadUriInBackground(
@@ -1128,7 +1561,8 @@ public class UploadForegroundService extends Service {
             String baseUrl,
             MetaInfo meta,
             String displayPath,
-            boolean suppressDoneAlert
+            boolean suppressDoneAlert,
+            boolean checkDuplicate
     ) {
         String fileName = meta.name;
         String safeDisplayPath = (displayPath != null && !displayPath.isEmpty()) ? displayPath : fileName;
@@ -1158,6 +1592,84 @@ public class UploadForegroundService extends Service {
         }
 
         try {
+            if (checkDuplicate) {
+                try {
+                    JSONObject dupReq = new JSONObject();
+                    if (folderId != null && !folderId.isEmpty()) {
+                        dupReq.put("folderId", folderId);
+                    }
+                    JSONArray names = new JSONArray();
+                    names.put(fileName);
+                    dupReq.put("names", names);
+                    JSONObject dupRes = postJsonWithRetry(baseUrl + "/api/files/check-duplicates", dupReq.toString(), cookies);
+                    JSONArray dupFiles = dupRes.optJSONArray("duplicateFiles");
+                    if (dupFiles != null && dupFiles.length() > 0) {
+                        JSONObject match = dupFiles.getJSONObject(0);
+                        String existingId = match.optString("id", "");
+                        String suggestedName = match.optString("suggestedName", fileName);
+                        long existingSize = match.optLong("size", 0L);
+
+                        synchronized (schedulerLock) {
+                            activeSlotJobIds.remove(jobId);
+                            resumeWaitQueue.remove(jobId);
+                            dispatchPendingUploads();
+                            schedulerLock.notifyAll();
+                        }
+
+                        conflictDecisions.remove(jobId);
+                        updateNativeConflictJobState(
+                                jobId,
+                                fileName,
+                                safeDisplayPath,
+                                fileSize,
+                                folderId,
+                                "file",
+                                existingId,
+                                suggestedName,
+                                existingSize
+                        );
+                        postAlertNotification(
+                                "Duplicate Found: " + fileName,
+                                "Upload paused — open app to Rename, Replace or Cancel"
+                        );
+
+                        ConflictDecision decision;
+                        synchronized (schedulerLock) {
+                            while ((decision = conflictDecisions.remove(jobId)) == null
+                                    && !globalCancelRequested
+                                    && !cancelledJobIds.contains(jobId)) {
+                                try {
+                                    schedulerLock.wait(1000L);
+                                } catch (InterruptedException ie) {
+                                    Thread.currentThread().interrupt();
+                                    throw new CancelledUploadException();
+                                }
+                            }
+                        }
+
+                        if (globalCancelRequested || cancelledJobIds.contains(jobId) || decision == null || "cancel".equals(decision.action)) {
+                            throw new CancelledUploadException();
+                        }
+
+                        if ("rename".equals(decision.action)) {
+                            String candidate = decision.newName.trim().replaceAll("[\\\\/:*?\"<>|]", "_");
+                            if (candidate.isEmpty()) candidate = suggestedName;
+                            fileName = candidate;
+                            int lastSlash = safeDisplayPath.lastIndexOf('/');
+                            safeDisplayPath = lastSlash >= 0
+                                    ? (safeDisplayPath.substring(0, lastSlash + 1) + fileName)
+                                    : fileName;
+                        } else if ("replace".equals(decision.action) && existingId != null && !existingId.isEmpty()) {
+                            waitIfPausedOrThrowCancelled(jobId, fileName, safeDisplayPath, fileSize, 0, 0, "Removing existing...", folderId);
+                            deleteWithRetry(baseUrl + "/api/files/" + existingId, cookies);
+                        }
+                    }
+                } catch (CancelledUploadException ce) {
+                    throw ce;
+                } catch (Exception ignored) {
+                }
+            }
+
             for (int sessionAttempt = 0; sessionAttempt <= 1; sessionAttempt++) {
                 try {
                     waitIfPausedOrThrowCancelled(jobId, fileName, safeDisplayPath, fileSize, 0, 0, "Waiting...", folderId);
@@ -1446,8 +1958,41 @@ public class UploadForegroundService extends Service {
         return new JSONObject(sb.toString());
     }
 
+    private void deleteWithRetry(String urlStr, String cookies) throws Exception {
+        int attempt = 0;
+        while (true) {
+            attempt++;
+            try {
+                HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+                conn.setRequestMethod("DELETE");
+                conn.setConnectTimeout(30000);
+                conn.setReadTimeout(60000);
+                if (cookies != null && !cookies.isEmpty()) {
+                    conn.setRequestProperty("Cookie", cookies);
+                }
+                int code = conn.getResponseCode();
+                conn.disconnect();
+                if ((code >= 200 && code < 300) || code == 404) {
+                    return;
+                }
+                throw new HttpStatusException(code, "Delete HTTP " + code);
+            } catch (HttpStatusException hse) {
+                boolean retryable = hse.statusCode == 408 || hse.statusCode == 429 || hse.statusCode >= 500;
+                if (!retryable || attempt >= 4) throw hse;
+                Thread.sleep(Math.min(8000L, 1500L * attempt));
+            } catch (IOException ioe) {
+                if (attempt >= 4) throw ioe;
+                Thread.sleep(Math.min(8000L, 1500L * attempt));
+            }
+        }
+    }
+
     @Override
     public void onDestroy() {
+        activeInstance = null;
+        synchronized (schedulerLock) {
+            schedulerLock.notifyAll();
+        }
         releaseWakeLock();
         if (executor != null) executor.shutdownNow();
         if (scanExecutor != null) scanExecutor.shutdownNow();
