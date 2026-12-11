@@ -8,7 +8,29 @@ const { invalidateUserCache } = require('../middleware/auth');
 
 const activeClients = new Map(); // userId -> TelegramClient
 const connectingClients = new Map(); // userId -> Promise<TelegramClient|null>
+const resettingClients = new Map(); // userId -> Promise<TelegramClient|null>
 const pendingAuth = new Map();   // userId -> { client, phoneNumber, phoneCodeHash, createdAt }
+
+function withTimeout(promise, ms, message = 'Operation timed out') {
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(message);
+      err.code = 'MTPROTO_TIMEOUT';
+      reject(err);
+    }, ms);
+  });
+  return Promise.race([
+    promise.finally(() => {
+      if (timer) clearTimeout(timer);
+    }),
+    timeoutPromise,
+  ]).catch((err) => {
+    // Prevent unhandled rejection if the underlying promise rejects after timeout
+    promise.catch(() => {});
+    throw err;
+  });
+}
 
 // Clean up expired pending auth sessions older than 10 mins
 setInterval(() => {
@@ -33,12 +55,17 @@ async function createClient(sessionStr = '') {
     new StringSession(sessionStr),
     TELEGRAM_API_ID,
     TELEGRAM_API_HASH,
-    { connectionRetries: 5 }
+    { connectionRetries: 5, floodSleepThreshold: 15 }
   );
   if (typeof client.setLogLevel === 'function') {
     client.setLogLevel('none');
   }
-  await client.connect();
+  try {
+    await withTimeout(client.connect(), 25000, 'Telegram connection timed out');
+  } catch (err) {
+    client.disconnect().catch(() => {});
+    throw err;
+  }
   return client;
 }
 
@@ -168,9 +195,11 @@ async function getClientForUser(userId) {
   const cached = activeClients.get(userId);
   if (cached) {
     if (!cached.connected) {
-      await cached.connect().catch(() => {});
+      await withTimeout(cached.connect(), 15000, 'Telegram reconnect timed out').catch(() => {});
     }
     if (cached.connected) return cached;
+    activeClients.delete(userId);
+    cached.disconnect().catch(() => {});
   }
 
   if (connectingClients.has(userId)) {
@@ -202,6 +231,27 @@ async function getClientForUser(userId) {
 
   connectingClients.set(userId, connectPromise);
   return connectPromise;
+}
+
+async function resetClientForUser(userId) {
+  if (!TELEGRAM_API_ID || !TELEGRAM_API_HASH) return null;
+  if (resettingClients.has(userId)) {
+    return resettingClients.get(userId);
+  }
+
+  const resetPromise = (async () => {
+    const old = activeClients.get(userId);
+    if (old) {
+      activeClients.delete(userId);
+      await old.disconnect().catch(() => {});
+    }
+    return getClientForUser(userId);
+  })().finally(() => {
+    resettingClients.delete(userId);
+  });
+
+  resettingClients.set(userId, resetPromise);
+  return resetPromise;
 }
 
 async function disconnectUser(userId) {
@@ -377,6 +427,7 @@ module.exports = {
   verifyPhoneCode,
   verifyTwoFactorPassword,
   getClientForUser,
+  resetClientForUser,
   disconnectUser,
   resolveEntityWithFallback,
   listUserChannels,

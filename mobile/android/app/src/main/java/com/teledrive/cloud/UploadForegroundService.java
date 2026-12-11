@@ -128,10 +128,22 @@ public class UploadForegroundService extends Service {
 
     private static class HttpStatusException extends Exception {
         final int statusCode;
+        final String code;
+        final int retryAfterSec;
 
         HttpStatusException(int statusCode, String message) {
+            this(statusCode, message, "", 0);
+        }
+
+        HttpStatusException(int statusCode, String message, String code, int retryAfterSec) {
             super(message);
             this.statusCode = statusCode;
+            this.code = code != null ? code : "";
+            this.retryAfterSec = Math.max(0, retryAfterSec);
+        }
+
+        boolean isLongRateLimit() {
+            return statusCode == 429 && ("FLOOD_WAIT".equals(code) || retryAfterSec > 20);
         }
     }
 
@@ -1281,6 +1293,18 @@ public class UploadForegroundService extends Service {
         }
     }
 
+    private int parseRetryAfterHeader(HttpURLConnection conn) {
+        try {
+            String raw = conn.getHeaderField("Retry-After");
+            if (raw != null && !raw.trim().isEmpty()) {
+                int parsed = Integer.parseInt(raw.trim());
+                if (parsed > 0) return parsed;
+            }
+        } catch (Exception ignored) {
+        }
+        return 0;
+    }
+
     private void postChunkWithRetry(String urlStr, byte[] buf, int len, String cookies) throws Exception {
         int attempt = 0;
         while (true) {
@@ -1306,6 +1330,7 @@ public class UploadForegroundService extends Service {
                     conn.disconnect();
                     return;
                 }
+                int headerRetryAfter = parseRetryAfterHeader(conn);
                 StringBuilder errBody = new StringBuilder();
                 InputStream errStream = conn.getErrorStream();
                 if (errStream != null) {
@@ -1319,16 +1344,36 @@ public class UploadForegroundService extends Service {
                 if (code == 400 && (rawErr.contains("SESSION_EXPIRED") || rawErr.contains("Upload session not found"))) {
                     throw new SessionExpiredException("Upload session not found");
                 }
-                throw new HttpStatusException(code, "HTTP " + code);
+                String errMsg = "HTTP " + code;
+                String errCode = "";
+                int retryAfterSec = headerRetryAfter;
+                try {
+                    JSONObject errJson = new JSONObject(rawErr);
+                    errMsg = errJson.optString("error", errMsg);
+                    errCode = errJson.optString("code", "");
+                    int jsonRetry = errJson.optInt("retryAfter", 0);
+                    if (jsonRetry > 0) retryAfterSec = jsonRetry;
+                } catch (Exception ignored) {
+                }
+                throw new HttpStatusException(code, errMsg, errCode, retryAfterSec);
             } catch (SessionExpiredException see) {
                 throw see;
             } catch (Exception e) {
-                boolean retryable = !(e instanceof HttpStatusException)
-                        || ((HttpStatusException) e).statusCode == 408
-                        || ((HttpStatusException) e).statusCode == 429
-                        || ((HttpStatusException) e).statusCode >= 500;
-                if (!retryable || attempt >= 7) throw e;
-                Thread.sleep(Math.min(12000L, 2000L * attempt));
+                if (e instanceof HttpStatusException) {
+                    HttpStatusException hse = (HttpStatusException) e;
+                    if (hse.isLongRateLimit()) {
+                        throw hse;
+                    }
+                    boolean retryable = hse.statusCode == 408 || hse.statusCode == 429 || hse.statusCode >= 500;
+                    if (!retryable || attempt >= 7) throw hse;
+                    long sleepMs = (hse.statusCode == 429 && hse.retryAfterSec > 0 && hse.retryAfterSec <= 20)
+                            ? (hse.retryAfterSec + 1L) * 1000L
+                            : Math.min(12000L, 2000L * attempt);
+                    Thread.sleep(sleepMs);
+                } else {
+                    if (attempt >= 7) throw e;
+                    Thread.sleep(Math.min(12000L, 2000L * attempt));
+                }
             }
         }
     }
@@ -1340,9 +1385,15 @@ public class UploadForegroundService extends Service {
             try {
                 return postJson(urlStr, jsonBody, cookies);
             } catch (HttpStatusException hse) {
+                if (hse.isLongRateLimit()) {
+                    throw hse;
+                }
                 boolean retryable = hse.statusCode == 408 || hse.statusCode == 429 || hse.statusCode >= 500;
                 if (!retryable || attempt >= 6) throw hse;
-                Thread.sleep(Math.min(12000L, 2000L * attempt));
+                long sleepMs = (hse.statusCode == 429 && hse.retryAfterSec > 0 && hse.retryAfterSec <= 20)
+                        ? (hse.retryAfterSec + 1L) * 1000L
+                        : Math.min(12000L, 2000L * attempt);
+                Thread.sleep(sleepMs);
             } catch (IOException ioe) {
                 if (attempt >= 6) throw ioe;
                 Thread.sleep(Math.min(12000L, 2000L * attempt));
@@ -1367,6 +1418,7 @@ public class UploadForegroundService extends Service {
         }
 
         int code = conn.getResponseCode();
+        int headerRetryAfter = parseRetryAfterHeader(conn);
         InputStream respStream = code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream();
         StringBuilder sb = new StringBuilder();
         if (respStream != null) {
@@ -1379,11 +1431,17 @@ public class UploadForegroundService extends Service {
 
         if (code < 200 || code >= 300) {
             String errMsg = "HTTP " + code;
+            String errCode = "";
+            int retryAfterSec = headerRetryAfter;
             try {
-                errMsg = new JSONObject(sb.toString()).optString("error", errMsg);
+                JSONObject errJson = new JSONObject(sb.toString());
+                errMsg = errJson.optString("error", errMsg);
+                errCode = errJson.optString("code", "");
+                int jsonRetry = errJson.optInt("retryAfter", 0);
+                if (jsonRetry > 0) retryAfterSec = jsonRetry;
             } catch (Exception ignored) {
             }
-            throw new HttpStatusException(code, errMsg);
+            throw new HttpStatusException(code, errMsg, errCode, retryAfterSec);
         }
         return new JSONObject(sb.toString());
     }

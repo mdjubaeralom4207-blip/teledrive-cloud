@@ -217,6 +217,30 @@ router.get('/workspace', async (req, res) => {
   }
 });
 
+function attachResponseAbortController(res) {
+  const ac = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      ac.abort();
+    }
+  });
+  return ac;
+}
+
+function sendUploadError(res, err, fallbackMsg) {
+  if (res.writableEnded || res.headersSent || err?.code === 'CLIENT_ABORTED') {
+    return;
+  }
+  if (err?.retryAfter) {
+    res.set('Retry-After', String(err.retryAfter));
+  }
+  res.status(err?.status || 400).json({
+    error: err?.message || fallbackMsg,
+    code: err?.code || undefined,
+    retryAfter: err?.retryAfter || undefined,
+  });
+}
+
 // Chunked Upload Endpoints
 router.post('/upload/init', async (req, res) => {
   try {
@@ -244,7 +268,7 @@ router.post('/upload/init', async (req, res) => {
     });
     res.json(result);
   } catch (err) {
-    res.status(400).json({ error: err.message || 'Upload initialization failed' });
+    sendUploadError(res, err, 'Upload initialization failed');
   }
 });
 
@@ -252,26 +276,29 @@ router.post(
   '/upload/:uploadId/chunk',
   express.raw({ type: 'application/octet-stream', limit: '12mb' }),
   async (req, res) => {
+    const ac = attachResponseAbortController(res);
     try {
       const chunkIndex = req.query.index || req.headers['x-chunk-index'] || 0;
       const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
-      const result = await appendChunk(req.params.uploadId, chunkIndex, buf, req.user.id);
-      res.json(result);
+      const result = await appendChunk(req.params.uploadId, chunkIndex, buf, req.user.id, ac.signal);
+      if (!res.writableEnded && !ac.signal.aborted) {
+        res.json(result);
+      }
     } catch (err) {
-      res.status(err.status || 400).json({
-        error: err.message || 'Chunk upload failed',
-        code: err.code || undefined,
-      });
+      sendUploadError(res, err, 'Chunk upload failed');
     }
   }
 );
 
 router.post('/upload/:uploadId/complete', async (req, res) => {
+  const ac = attachResponseAbortController(res);
   try {
-    const result = await completeUpload(req.params.uploadId, req.user.id);
-    res.json(result);
+    const result = await completeUpload(req.params.uploadId, req.user.id, ac.signal);
+    if (!res.writableEnded && !ac.signal.aborted) {
+      res.json(result);
+    }
   } catch (err) {
-    res.status(err.status || 400).json({ error: err.message || 'Failed to finalize upload' });
+    sendUploadError(res, err, 'Failed to finalize upload');
   }
 });
 

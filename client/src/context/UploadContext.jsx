@@ -24,6 +24,11 @@ const MAX_SESSION_RESTARTS = 2;
 
 function isTransientError(err) {
   if (!err) return false;
+  const code = err.code || err.data?.code;
+  const retryAfter = Number(err.retryAfter || err.data?.retryAfter || 0);
+  if (code === 'FLOOD_WAIT' && (retryAfter > 20 || retryAfter === 0)) {
+    return false;
+  }
   const status = Number(err.status || 0);
   if (status === 408 || status === 429 || status >= 500) return true;
   const msg = String(err.message || '');
@@ -301,7 +306,11 @@ export function UploadProvider({ children }) {
           if ((localId && cancelledRef.current.has(localId)) || !isTransientError(err) || attempt > maxRetries) {
             throw err;
           }
-          const waitMs = Math.min(15000, 2000 * attempt);
+          const retryAfter = Number(err.retryAfter || err.data?.retryAfter || 0);
+          const waitMs =
+            Number(err.status) === 429 && retryAfter > 0 && retryAfter <= 20
+              ? (retryAfter + 1) * 1000
+              : Math.min(15000, 2000 * attempt);
           const waitSec = Math.round(waitMs / 1000);
           if (localId) {
             updateJob(localId, {
@@ -332,14 +341,19 @@ export function UploadProvider({ children }) {
         } else {
           let errMsg = `Chunk failed (${xhr.status})`;
           let errCode;
+          let parsed = null;
+          let retryAfter = Number(xhr.getResponseHeader('Retry-After') || 0);
           try {
-            const parsed = JSON.parse(xhr.responseText);
+            parsed = JSON.parse(xhr.responseText);
             errMsg = parsed?.error || errMsg;
             errCode = parsed?.code;
+            if (parsed?.retryAfter) retryAfter = Number(parsed.retryAfter);
           } catch {}
           const err = new Error(errMsg);
           err.status = xhr.status;
           err.code = errCode;
+          err.retryAfter = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : 0;
+          err.data = parsed;
           reject(err);
         }
       };
@@ -366,7 +380,11 @@ export function UploadProvider({ children }) {
           throw err;
         }
         onProgress(0);
-        const waitMs = Math.min(15000, 2000 * attempt);
+        const retryAfter = Number(err.retryAfter || err.data?.retryAfter || 0);
+        const waitMs =
+          Number(err.status) === 429 && retryAfter > 0 && retryAfter <= 20
+            ? (retryAfter + 1) * 1000
+            : Math.min(15000, 2000 * attempt);
         const waitSec = Math.round(waitMs / 1000);
         updateJob(localId, {
           phase: `Retrying chunk ${chunkIndex + 1} (${attempt}/${MAX_CHUNK_RETRIES}) in ${waitSec}s...`,
