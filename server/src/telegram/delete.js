@@ -142,7 +142,7 @@ async function deleteTelegramMessagesForFiles(userId, fileRows) {
 /**
  * Permanently deletes files from Telegram, local disk, and SQLite/Turso DB.
  */
-async function permanentlyDeleteFiles(db, userId, fileRows) {
+async function permanentlyDeleteFiles(db, userId, fileRows, { skipTelegram = false } = {}) {
   const uniqueMap = new Map();
   for (const f of fileRows || []) {
     if (f && f.id && !uniqueMap.has(f.id)) {
@@ -150,16 +150,28 @@ async function permanentlyDeleteFiles(db, userId, fileRows) {
     }
   }
   const uniqueFiles = Array.from(uniqueMap.values());
+  const telegramRefs = uniqueFiles
+    .filter((f) => f?.storage_type === 'telegram' && Number.isInteger(Number(f?.tg_message_id)) && Number(f?.tg_message_id) > 0)
+    .map((f) => ({
+      tg_chat_id: f.tg_chat_id || 'me',
+      tg_message_id: Number(f.tg_message_id),
+      tg_channel_username: f.tg_channel_username || null,
+      storage_type: f.storage_type,
+    }));
+
   if (uniqueFiles.length === 0) {
     return {
       deletedFiles: 0,
       telegramDeleted: 0,
       telegramFailed: 0,
       telegramWarning: null,
+      telegramRefs: [],
     };
   }
 
-  const tgRes = await deleteTelegramMessagesForFiles(userId, uniqueFiles);
+  const tgRes = skipTelegram
+    ? { deletedCount: 0, failedCount: 0, warning: null }
+    : await deleteTelegramMessagesForFiles(userId, uniqueFiles);
 
   for (const f of uniqueFiles) {
     if (f.storage_type === 'local' && f.local_path) {
@@ -184,6 +196,7 @@ async function permanentlyDeleteFiles(db, userId, fileRows) {
     telegramDeleted: tgRes.deletedCount,
     telegramFailed: tgRes.failedCount,
     telegramWarning: tgRes.warning,
+    telegramRefs,
   };
 }
 

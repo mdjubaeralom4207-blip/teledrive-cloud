@@ -52,6 +52,19 @@ import { useToast } from '../context/ToastContext';
 import { useUpload } from '../context/UploadContext';
 import { isNativeApp, nativeStartDownload, nativeGetAppVersion } from '../utils/nativeBridge';
 import {
+  syncStorageChannelDirect,
+  deleteTelegramMessagesDirect,
+} from '../telegram/browserClient';
+import {
+  registerFilesForStreaming,
+  downloadTelegramFileFallback,
+} from '../telegram/browserStream';
+import {
+  getDirectStreamUrl,
+  getDirectDownloadUrl,
+  isDirectStreamSwReady,
+} from '../telegram/swStreamBridge';
+import {
   formatBytes,
   formatDateShort,
   formatDuration,
@@ -255,6 +268,7 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
         if (reqSeq !== loadSeqRef.current) return;
 
         workspaceCacheRef.current.set(cacheKey, res);
+        registerFilesForStreaming(res.files || []);
         setFolders(res.folders || []);
         setFiles(res.files || []);
         setBreadcrumbs(res.breadcrumbs || []);
@@ -340,14 +354,18 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
     try {
       const res = await apiFetch('/files/bulk', {
         method: 'POST',
-        body: { fileIds, action },
+        body: { fileIds, action, skipTelegram: action === 'delete' },
       });
-      if (action === 'delete' && res?.telegramWarning) {
-        showToast(res.telegramWarning, 'error', 6000);
+      let tgDelRes = { deletedCount: res?.telegramDeleted || 0, warning: res?.telegramWarning || null };
+      if (action === 'delete' && res?.telegramRefs?.length > 0) {
+        tgDelRes = await deleteTelegramMessagesDirect(res.telegramRefs);
+      }
+      if (action === 'delete' && tgDelRes.warning) {
+        showToast(tgDelRes.warning, 'error', 6000);
       } else {
         showToast(
           action === 'delete'
-            ? res?.telegramDeleted > 0
+            ? tgDelRes.deletedCount > 0
               ? `Permanently deleted ${fileIds.length} file(s) from app & Telegram`
               : `Deleted ${fileIds.length} file(s)`
             : action === 'restore'
@@ -369,12 +387,16 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
   const handleEmptyTrash = async () => {
     if (!window.confirm('Permanently delete all items in Trash? This cannot be undone.')) return;
     try {
-      const res = await apiFetch('/files/trash/empty', { method: 'DELETE' });
-      if (res?.telegramWarning) {
-        showToast(res.telegramWarning, 'error', 6000);
+      const res = await apiFetch('/files/trash/empty?skipTelegram=1', { method: 'DELETE' });
+      let tgDelRes = { deletedCount: res?.telegramDeleted || 0, warning: res?.telegramWarning || null };
+      if (res?.telegramRefs?.length > 0) {
+        tgDelRes = await deleteTelegramMessagesDirect(res.telegramRefs);
+      }
+      if (tgDelRes.warning) {
+        showToast(tgDelRes.warning, 'error', 6000);
       } else {
         showToast(
-          res?.telegramDeleted > 0
+          tgDelRes.deletedCount > 0
             ? `Trash emptied (${res.deletedFiles} files removed from app & Telegram)`
             : `Trash emptied (${res.deletedFiles} files removed)`,
           'info'
@@ -391,10 +413,13 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
   const handleSyncChannel = async () => {
     setSyncingChannel(true);
     try {
-      const res = await apiFetch('/files/sync-channel', {
-        method: 'POST',
-        body: { folderId: section === 'drive' ? currentFolderId : null, limit: 50 },
+      const res = await syncStorageChannelDirect({
+        folderId: section === 'drive' ? currentFolderId : null,
+        limit: 50,
       });
+      if (res?.files?.length) {
+        registerFilesForStreaming(res.files);
+      }
       showToast(
         res.syncedCount > 0
           ? `Synced ${res.syncedCount} new file(s) from ${res.channelTitle}!`
@@ -468,13 +493,20 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
       setFiles((prev) => prev.filter((f) => f.id !== item.id));
     }
     try {
-      const endpoint = kind === 'folder' ? `/folders/${item.id}` : `/files/${item.id}`;
+      const endpoint =
+        kind === 'folder'
+          ? `/folders/${item.id}?skipTelegram=1`
+          : `/files/${item.id}?skipTelegram=1`;
       const res = await apiFetch(endpoint, { method: 'DELETE' });
-      if (res?.telegramWarning) {
-        showToast(res.telegramWarning, 'error', 6000);
+      let tgDelRes = { deletedCount: res?.telegramDeleted || 0, warning: res?.telegramWarning || null };
+      if (res?.telegramRefs?.length > 0) {
+        tgDelRes = await deleteTelegramMessagesDirect(res.telegramRefs);
+      }
+      if (tgDelRes.warning) {
+        showToast(tgDelRes.warning, 'error', 6000);
       } else {
         showToast(
-          res?.telegramDeleted > 0
+          tgDelRes.deletedCount > 0
             ? 'Permanently deleted from app & Telegram'
             : 'Permanently deleted',
           'info'
@@ -521,7 +553,7 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
       return (
         <div className="relative aspect-[16/10] bg-slate-900 overflow-hidden flex items-center justify-center">
           <img
-            src={`/api/stream/${file.id}`}
+            src={getDirectStreamUrl(file)}
             alt={file.name}
             loading="lazy"
             className="w-full h-full object-cover"
@@ -1040,7 +1072,7 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
                                   Preview / Play
                                 </button>
                                 <a
-                                  href={`/api/download/${file.id}/${encodeURIComponent(file.name)}`}
+                                  href={getDirectDownloadUrl(file)}
                                   download={file.name}
                                   onClick={(e) => {
                                     setOpenMenuKey(null);
@@ -1052,6 +1084,12 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
                                         mimeType: file.mime_type || 'application/octet-stream',
                                       });
                                       showToast(`Downloading ${file.name}...`, 'info');
+                                    } else if (file.storage_type !== 'local' && !isDirectStreamSwReady()) {
+                                      e.preventDefault();
+                                      showToast(`Preparing download for ${file.name}...`, 'info');
+                                      downloadTelegramFileFallback(file).catch((err) =>
+                                        showToast(err.message || 'Download failed', 'error')
+                                      );
                                     }
                                   }}
                                   className="w-full px-3.5 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5"
@@ -1273,8 +1311,14 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
                   } else {
                     selectedFiles.forEach((f, idx) => {
                       setTimeout(() => {
+                        if (f.storage_type !== 'local' && !isDirectStreamSwReady()) {
+                          downloadTelegramFileFallback(f).catch((err) =>
+                            showToast(err.message || `Download failed (${f.name})`, 'error')
+                          );
+                          return;
+                        }
                         const a = document.createElement('a');
-                        a.href = `/api/download/${f.id}/${encodeURIComponent(f.name)}`;
+                        a.href = getDirectDownloadUrl(f);
                         a.download = f.name;
                         document.body.appendChild(a);
                         a.click();

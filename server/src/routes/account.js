@@ -1,12 +1,15 @@
 const express = require('express');
 const { getDb } = require('../db');
 const { requireAuth, invalidateUserCache } = require('../middleware/auth');
+const { TELEGRAM_API_ID, TELEGRAM_API_HASH } = require('../config');
 const {
   hashPassword,
   verifyPassword,
   generateTotpSecret,
   verifyTotp,
   getOtpAuthUri,
+  encryptString,
+  decryptString,
 } = require('../crypto');
 const {
   startPhoneAuth,
@@ -158,6 +161,100 @@ router.post('/2fa/disable', rejectIfDemo, accountSecLimiter, async (req, res) =>
 });
 
 // Telegram MTProto Integration
+router.get('/telegram/client-config', async (req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store');
+    const demo = isDemoAccount(req.user);
+    if (demo) {
+      return res.json({
+        apiId: TELEGRAM_API_ID,
+        apiHash: TELEGRAM_API_HASH,
+        sessionString: null,
+        connected: false,
+        username: null,
+        phone: null,
+        connectedAt: null,
+        storageChatId: 'me',
+        storageChatTitle: 'Saved Messages',
+        isDemo: true,
+      });
+    }
+
+    const db = getDb();
+    const rowRes = await db.execute({
+      sql: 'SELECT tg_session_enc, tg_username, tg_phone, tg_connected_at, tg_storage_chat_id, tg_storage_chat_title FROM users WHERE id = ?',
+      args: [req.user.id],
+    });
+    const row = rowRes.rows[0] || {};
+    let sessionString = null;
+    if (row.tg_session_enc) {
+      try {
+        sessionString = decryptString(row.tg_session_enc) || null;
+      } catch {
+        sessionString = null;
+      }
+    }
+
+    res.json({
+      apiId: TELEGRAM_API_ID,
+      apiHash: TELEGRAM_API_HASH,
+      sessionString,
+      connected: Boolean(sessionString),
+      username: row.tg_username || null,
+      phone: row.tg_phone || null,
+      connectedAt: row.tg_connected_at || null,
+      storageChatId: row.tg_storage_chat_id || 'me',
+      storageChatTitle: row.tg_storage_chat_title || 'Saved Messages',
+      isDemo: false,
+    });
+  } catch (err) {
+    console.error('[Account] Telegram client-config error:', err);
+    res.status(500).json({ error: 'Failed to load Telegram client configuration' });
+  }
+});
+
+router.post('/telegram/save-session', rejectIfDemo, async (req, res) => {
+  try {
+    const sessionString = String(req.body?.sessionString || '').trim();
+    if (!sessionString) {
+      return res.status(400).json({ error: 'Telegram session string is required' });
+    }
+    const username = req.body?.username ? String(req.body.username).trim() : 'Telegram User';
+    const phone = req.body?.phone ? String(req.body.phone).trim() : '';
+    const now = new Date().toISOString();
+    const encrypted = encryptString(sessionString);
+
+    const db = getDb();
+    await db.execute({
+      sql: 'UPDATE users SET tg_session_enc = ?, tg_username = ?, tg_phone = ?, tg_connected_at = ? WHERE id = ?',
+      args: [encrypted, username, phone, now, req.user.id],
+    });
+
+    const existingSys = await db.execute({
+      sql: "SELECT value FROM system_settings WHERE key = 'default_tg_session'",
+      args: [],
+    });
+    if (!existingSys.rows[0]?.value) {
+      await db.execute({
+        sql: "INSERT OR REPLACE INTO system_settings (key, value) VALUES ('default_tg_session', ?)",
+        args: [encrypted],
+      });
+    }
+
+    invalidateUserCache(req.user.id);
+    res.json({
+      ok: true,
+      connected: true,
+      username,
+      phone,
+      connectedAt: now,
+    });
+  } catch (err) {
+    console.error('[Account] Save Telegram session error:', err);
+    res.status(500).json({ error: 'Failed to save Telegram session' });
+  }
+});
+
 router.get('/telegram/status', async (req, res) => {
   res.json({
     connected: Boolean(req.user.tg_username || req.user.tg_connected_at),
@@ -184,6 +281,21 @@ router.get('/telegram/channels', async (req, res) => {
 
 router.post('/telegram/storage-target', rejectIfDemo, async (req, res) => {
   try {
+    if (req.body?.direct === true) {
+      const rawChatId = String(req.body.chatId || 'me').trim() || 'me';
+      const rawTitle = String(req.body.chatTitle || (rawChatId === 'me' ? 'Saved Messages' : rawChatId)).trim();
+      const db = getDb();
+      await db.execute({
+        sql: 'UPDATE users SET tg_storage_chat_id = ?, tg_storage_chat_title = ? WHERE id = ?',
+        args: [rawChatId, rawTitle, req.user.id],
+      });
+      invalidateUserCache(req.user.id);
+      return res.json({
+        ok: true,
+        storageChatId: rawChatId,
+        storageChatTitle: rawTitle,
+      });
+    }
     const result = await setUserStorageTarget(req.user.id, {
       chatId: req.body.chatId,
       chatTitle: req.body.chatTitle,

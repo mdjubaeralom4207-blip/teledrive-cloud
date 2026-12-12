@@ -45,7 +45,10 @@ function setCachedPhoto(fileId, buf, contentType) {
 
 function resolveStreamWindowBytes(req) {
   const raw = Number(req.query?.chunkMb);
-  const mb = Number.isFinite(raw) && raw > 0 ? Math.min(32, Math.max(1, Math.round(raw))) : DEFAULT_CHUNK_MB;
+  let mb = Number.isFinite(raw) && raw > 0 ? Math.min(32, Math.max(1, Math.round(raw))) : DEFAULT_CHUNK_MB;
+  if (process.env.VERCEL) {
+    mb = Math.min(mb, 3);
+  }
   return mb * 1024 * 1024;
 }
 

@@ -1,6 +1,9 @@
 const express = require('express');
 const fs = require('fs');
+const { v4: uuidv4 } = require('uuid');
+const mime = require('mime-types');
 const { getDb } = require('../db');
+const { generateToken } = require('../crypto');
 const { requireAuth } = require('../middleware/auth');
 const {
   initUpload,
@@ -317,6 +320,169 @@ router.delete('/upload/:uploadId', async (req, res) => {
   }
 });
 
+// Direct Browser-to-Telegram file registration endpoints (zero server bandwidth)
+router.post('/register', async (req, res) => {
+  try {
+    if (String(req.user?.email || '').toLowerCase() === 'demo@teledrive.cloud') {
+      return res.status(403).json({ error: 'Demo account cannot register Telegram uploads.' });
+    }
+
+    const body = req.body || {};
+    const rawName = String(body.name || '').replace(/[\\/:*?"<>|]/g, '_').slice(0, 180).trim();
+    if (!rawName) return res.status(400).json({ error: 'File name is required' });
+
+    const tgMessageId = Number(body.tgMessageId);
+    if (!Number.isInteger(tgMessageId) || tgMessageId <= 0) {
+      return res.status(400).json({ error: 'Valid Telegram message ID is required' });
+    }
+
+    const size = Math.max(0, Number(body.size) || 0);
+    const folderId = body.folderId ? String(body.folderId) : null;
+    const db = getDb();
+
+    if (folderId) {
+      const fCheck = await db.execute({
+        sql: 'SELECT id FROM folders WHERE id = ? AND user_id = ?',
+        args: [folderId, req.user.id],
+      });
+      if (!fCheck.rows[0]) {
+        return res.status(404).json({ error: 'Target folder not found' });
+      }
+    }
+
+    const resolvedMime = String(body.mimeType || '').trim() || mime.lookup(rawName) || 'application/octet-stream';
+    const safeDuration = Math.max(0, Math.round(Number(body.duration) || 0));
+    const safeThumb =
+      typeof body.thumbnail === 'string' && body.thumbnail.startsWith('data:image/') && body.thumbnail.length <= 85000
+        ? body.thumbnail
+        : null;
+    const tgChatId = String(body.tgChatId || 'me').trim() || 'me';
+    const tgChannelUsername = body.tgChannelUsername ? String(body.tgChannelUsername).trim() : null;
+    const storageType = body.storageType === 'telegram_import' ? 'telegram_import' : 'telegram';
+    const isImported = body.isImported ? 1 : 0;
+    const createdAt =
+      body.createdAt && !Number.isNaN(Date.parse(body.createdAt))
+        ? new Date(body.createdAt).toISOString()
+        : new Date().toISOString();
+
+    const fileId = uuidv4();
+    const shareToken = generateToken(12);
+
+    await db.execute({
+      sql: `INSERT INTO files (
+        id, user_id, folder_id, name, mime_type, size, duration, thumbnail, storage_type,
+        tg_chat_id, tg_message_id, tg_channel_username, is_imported, is_starred, is_trashed,
+        share_token, share_access, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, 'restricted', ?)`,
+      args: [
+        fileId,
+        req.user.id,
+        folderId,
+        rawName,
+        resolvedMime,
+        size,
+        safeDuration,
+        safeThumb,
+        storageType,
+        tgChatId,
+        tgMessageId,
+        tgChannelUsername,
+        isImported,
+        shareToken,
+        createdAt,
+      ],
+    });
+
+    const rowRes = await db.execute({ sql: 'SELECT * FROM files WHERE id = ?', args: [fileId] });
+    res.status(201).json({ ok: true, file: rowRes.rows[0] });
+  } catch (err) {
+    console.error('[Files] Register error:', err);
+    res.status(500).json({ error: 'Failed to register uploaded file' });
+  }
+});
+
+router.post('/register-batch', async (req, res) => {
+  try {
+    if (String(req.user?.email || '').toLowerCase() === 'demo@teledrive.cloud') {
+      return res.status(403).json({ error: 'Demo account cannot sync Telegram channels.' });
+    }
+
+    const body = req.body || {};
+    const folderId = body.folderId ? String(body.folderId) : null;
+    const tgChatId = String(body.tgChatId || 'me').trim() || 'me';
+    const channelTitle = String(body.channelTitle || 'Saved Messages').trim() || 'Saved Messages';
+    const items = Array.isArray(body.items) ? body.items.slice(0, 100) : [];
+    const db = getDb();
+
+    if (folderId) {
+      const fCheck = await db.execute({
+        sql: 'SELECT id FROM folders WHERE id = ? AND user_id = ?',
+        args: [folderId, req.user.id],
+      });
+      if (!fCheck.rows[0]) {
+        return res.status(404).json({ error: 'Target folder not found' });
+      }
+    }
+
+    const existingRes = await db.execute({
+      sql: 'SELECT tg_message_id FROM files WHERE user_id = ? AND tg_chat_id = ? AND tg_message_id IS NOT NULL',
+      args: [req.user.id, tgChatId],
+    });
+    const existingMsgIds = new Set(existingRes.rows.map((r) => Number(r.tg_message_id)));
+
+    let syncedCount = 0;
+    let skippedCount = 0;
+    const addedFiles = [];
+
+    for (const item of items) {
+      const msgId = Number(item?.tgMessageId);
+      if (!Number.isInteger(msgId) || msgId <= 0) continue;
+      if (existingMsgIds.has(msgId)) {
+        skippedCount += 1;
+        continue;
+      }
+
+      const safeName =
+        String(item.name || `Telegram_Media_${msgId}`).replace(/[\\/:*?"<>|]/g, '_').slice(0, 180).trim() ||
+        `Telegram_Media_${msgId}`;
+      const resolvedMime = String(item.mimeType || '').trim() || mime.lookup(safeName) || 'application/octet-stream';
+      const size = Math.max(0, Number(item.size) || 0);
+      const duration = Math.max(0, Math.round(Number(item.duration) || 0));
+      const createdAt =
+        item.createdAt && !Number.isNaN(Date.parse(item.createdAt))
+          ? new Date(item.createdAt).toISOString()
+          : new Date().toISOString();
+
+      const fileId = uuidv4();
+      const shareToken = generateToken(12);
+
+      await db.execute({
+        sql: `INSERT INTO files (
+          id, user_id, folder_id, name, mime_type, size, duration, storage_type,
+          tg_chat_id, tg_message_id, is_imported, is_starred, is_trashed,
+          share_token, share_access, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'telegram', ?, ?, 1, 0, 0, ?, 'restricted', ?)`,
+        args: [fileId, req.user.id, folderId, safeName, resolvedMime, size, duration, tgChatId, msgId, shareToken, createdAt],
+      });
+
+      existingMsgIds.add(msgId);
+      syncedCount += 1;
+      const rowRes = await db.execute({ sql: 'SELECT * FROM files WHERE id = ?', args: [fileId] });
+      if (rowRes.rows[0]) addedFiles.push(rowRes.rows[0]);
+    }
+
+    res.json({
+      syncedCount,
+      skippedCount,
+      channelTitle,
+      files: addedFiles,
+    });
+  } catch (err) {
+    console.error('[Files] Register-batch error:', err);
+    res.status(500).json({ error: 'Failed to sync channel files' });
+  }
+});
+
 // Zero-wait Telegram Channel Link Importer
 router.post('/import-link', async (req, res) => {
   try {
@@ -510,10 +676,12 @@ router.post('/bulk', async (req, res) => {
         });
       }
     } else if (action === 'delete') {
-      const delRes = await permanentlyDeleteFiles(db, req.user.id, owned);
+      const skipTelegram = req.query.skipTelegram === '1' || req.body?.skipTelegram === true;
+      const delRes = await permanentlyDeleteFiles(db, req.user.id, owned, { skipTelegram });
       bulkExtra = {
         telegramDeleted: delRes.telegramDeleted,
         telegramWarning: delRes.telegramWarning,
+        telegramRefs: delRes.telegramRefs || [],
       };
     } else {
       return res.status(400).json({ error: 'Unsupported bulk action' });
@@ -556,7 +724,8 @@ router.delete('/trash/empty', async (req, res) => {
     }
 
     const combinedFiles = [...trashedFilesRes.rows, ...nestedFolderFiles];
-    const delRes = await permanentlyDeleteFiles(db, req.user.id, combinedFiles);
+    const skipTelegram = req.query.skipTelegram === '1' || req.body?.skipTelegram === true;
+    const delRes = await permanentlyDeleteFiles(db, req.user.id, combinedFiles, { skipTelegram });
 
     if (allTrashedFolderIds.length > 0) {
       const folderPlaceholders = allTrashedFolderIds.map(() => '?').join(',');
@@ -572,6 +741,7 @@ router.delete('/trash/empty', async (req, res) => {
       deletedFolders: allTrashedFolderIds.length,
       telegramDeleted: delRes.telegramDeleted,
       telegramWarning: delRes.telegramWarning,
+      telegramRefs: delRes.telegramRefs || [],
     });
   } catch (err) {
     console.error('[EmptyTrash] Error:', err);
@@ -681,12 +851,14 @@ router.delete('/:id', async (req, res) => {
     const file = existing.rows[0];
     if (!file) return res.status(404).json({ error: 'File not found' });
 
-    const delRes = await permanentlyDeleteFiles(db, req.user.id, [file]);
+    const skipTelegram = req.query.skipTelegram === '1' || req.body?.skipTelegram === true;
+    const delRes = await permanentlyDeleteFiles(db, req.user.id, [file], { skipTelegram });
 
     res.json({
       ok: true,
       telegramDeleted: delRes.telegramDeleted,
       telegramWarning: delRes.telegramWarning,
+      telegramRefs: delRes.telegramRefs || [],
     });
   } catch (err) {
     console.error('[Files] Delete error:', err);

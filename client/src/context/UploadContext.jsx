@@ -19,6 +19,9 @@ import {
   syncTransferSettingsToNative,
   TRANSFER_SETTINGS_EVENT,
 } from '../utils/transferSettings';
+import { fetchClientConfig, deleteTelegramMessagesDirect } from '../telegram/browserClient';
+import { uploadFileDirectToTelegram } from '../telegram/browserUpload';
+import { registerFilesForStreaming } from '../telegram/browserStream';
 
 const UploadContext = createContext(null);
 
@@ -570,6 +573,77 @@ export function UploadProvider({ children }) {
       try {
         await waitIfPausedAndEnsureSlot(localId, 'Generating thumbnail & metadata...');
         const { thumbnail, duration } = await extractMediaMeta(file);
+
+        const cfg = !isNativeApp() ? await fetchClientConfig().catch(() => null) : null;
+        if (!isNativeApp() && cfg && !cfg.isDemo) {
+          if (!cfg.connected || !cfg.sessionString) {
+            throw new Error(
+              'Please connect your Telegram account in Account Settings -> Telegram Integration before uploading.'
+            );
+          }
+
+          if (cancelledRef.current.has(localId)) return;
+          sendSystemNotification(
+            'Uploading to TeleDrive Cloud',
+            `Uploading ${effectiveName}...`,
+            `upload-${localId}`
+          );
+
+          let lastDirectNotifPct = -25;
+          const partConcurrency = maxConcurrentUploadsRef.current >= 3 ? 1 : CHUNK_CONCURRENCY;
+          const compRes = await uploadFileDirectToTelegram({
+            file,
+            effectiveName,
+            folderId: folderId || null,
+            thumbnail,
+            duration,
+            fingerprint,
+            partConcurrency,
+            waitIfPaused: () => waitIfPausedAndEnsureSlot(localId, 'Uploading directly to Telegram'),
+            isCancelled: () => cancelledRef.current.has(localId),
+            onPhase: (phaseText) => {
+              updateJob(localId, { phase: phaseText });
+            },
+            onProgress: (uploadedBytes, speedBps, etaSec, pct) => {
+              if (pct >= lastDirectNotifPct + 25 && pct > 0 && pct < 100) {
+                lastDirectNotifPct = pct;
+                sendSystemNotification(
+                  `Uploading ${pct}% — TeleDrive`,
+                  `${effectiveName} (${Math.round((speedBps / (1024 * 1024)) * 10) / 10} MB/s)`,
+                  `upload-${localId}`
+                );
+              }
+              updateJob(localId, {
+                uploadedBytes,
+                percent: pct,
+                speedBps: pausedRef.current.has(localId) ? 0 : speedBps,
+                etaSec,
+              });
+            },
+          });
+
+          if (compRes?.file) {
+            registerFilesForStreaming([compRes.file]);
+          }
+          taskMetaMapRef.current.delete(localId);
+          updateJob(localId, {
+            status: 'done',
+            phase: 'Completed',
+            percent: 100,
+            uploadedBytes: file.size,
+            cloudPercent: 100,
+            speedBps: 0,
+            file: compRes.file,
+          });
+          notifyComplete(compRes.file);
+          showToast(`${effectiveName} uploaded to TeleDrive Cloud`, 'success');
+          sendSystemNotification(
+            'Upload Complete ✓',
+            `${effectiveName} is saved to TeleDrive Cloud.`,
+            `upload-${localId}`
+          );
+          return;
+        }
 
         for (let sessionAttempt = 0; sessionAttempt <= MAX_SESSION_RESTARTS; sessionAttempt += 1) {
           if (cancelledRef.current.has(localId)) return;
@@ -1281,7 +1355,10 @@ export function UploadProvider({ children }) {
         try {
           if (action === 'replace' && meta.existingId) {
             updateJob(localId, { phase: 'Removing existing file...' });
-            await apiFetch(`/files/${meta.existingId}`, { method: 'DELETE' });
+            const delRes = await apiFetch(`/files/${meta.existingId}?skipTelegram=1`, { method: 'DELETE' });
+            if (delRes?.telegramRefs?.length > 0) {
+              await deleteTelegramMessagesDirect(delRes.telegramRefs).catch(() => {});
+            }
             notifyComplete(null);
           }
           const finalName =
@@ -1322,7 +1399,10 @@ export function UploadProvider({ children }) {
         try {
           if (action === 'replace' && meta.existingId) {
             updateJob(localId, { phase: 'Removing existing folder...' });
-            await apiFetch(`/folders/${meta.existingId}`, { method: 'DELETE' });
+            const delRes = await apiFetch(`/folders/${meta.existingId}?skipTelegram=1`, { method: 'DELETE' });
+            if (delRes?.telegramRefs?.length > 0) {
+              await deleteTelegramMessagesDirect(delRes.telegramRefs).catch(() => {});
+            }
             notifyComplete(null);
           }
           const newRoot =

@@ -7,7 +7,9 @@ function signUserToken(user) {
 }
 
 const IS_SECURE_COOKIE =
-  process.env.NODE_ENV === 'production' || Boolean(process.env.APP_URL?.startsWith('https://'));
+  process.env.NODE_ENV === 'production' ||
+  Boolean(process.env.VERCEL) ||
+  Boolean(process.env.APP_URL?.startsWith('https://'));
 
 function setAuthCookie(res, token) {
   res.cookie('td_token', token, {

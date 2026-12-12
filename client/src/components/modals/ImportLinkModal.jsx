@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
 import { X, Link2, Sparkles, ArrowRight, Loader2 } from 'lucide-react';
-import { apiFetch } from '../../api/client';
 import { useToast } from '../../context/ToastContext';
+import { importTelegramLinkDirect } from '../../telegram/browserClient';
+import { registerFilesForStreaming } from '../../telegram/browserStream';
 
 export default function ImportLinkModal({ open, onClose, folderId, onImported }) {
   const { showToast } = useToast();
@@ -15,10 +16,13 @@ export default function ImportLinkModal({ open, onClose, folderId, onImported })
     if (!url.trim()) return;
     setImporting(true);
     try {
-      const res = await apiFetch('/files/import-link', {
-        method: 'POST',
-        body: { url: url.trim(), folderId: folderId || null },
+      const res = await importTelegramLinkDirect({
+        url: url.trim(),
+        folderId: folderId || null,
       });
+      if (res?.file) {
+        registerFilesForStreaming([res.file]);
+      }
       showToast(`Imported "${res.file.name}" from ${res.sourceTitle}`, 'success');
       setUrl('');
       onImported?.(res.file);

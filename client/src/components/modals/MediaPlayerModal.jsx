@@ -19,6 +19,15 @@ import {
 } from 'lucide-react';
 import { formatBytes, formatDuration, getFileKind } from '../../utils/format';
 import { isNativeApp, nativeStartDownload } from '../../utils/nativeBridge';
+import {
+  registerFilesForStreaming,
+  downloadTelegramFileFallback,
+} from '../../telegram/browserStream';
+import {
+  getDirectStreamUrl,
+  getDirectDownloadUrl,
+  isDirectStreamSwReady,
+} from '../../telegram/swStreamBridge';
 
 function convertSrtToVtt(srtText) {
   const normalized = String(srtText || '')
@@ -112,7 +121,7 @@ export default function MediaPlayerModal({
       if (!targetFile) return '';
       if (typeof getStreamUrl === 'function') return getStreamUrl(targetFile);
       if (file && targetFile.id === file.id && streamUrlOverride) return streamUrlOverride;
-      return `/api/stream/${targetFile.id}`;
+      return getDirectStreamUrl(targetFile);
     },
     [file, getStreamUrl, streamUrlOverride]
   );
@@ -122,10 +131,17 @@ export default function MediaPlayerModal({
       if (!targetFile) return '';
       if (typeof getDownloadUrl === 'function') return getDownloadUrl(targetFile);
       if (file && targetFile.id === file.id && downloadUrlOverride) return downloadUrlOverride;
-      return `/api/download/${targetFile.id}/${encodeURIComponent(targetFile.name)}`;
+      return getDirectDownloadUrl(targetFile);
     },
     [file, getDownloadUrl, downloadUrlOverride]
   );
+
+  useEffect(() => {
+    const list = Array.isArray(files) && files.length ? files : file ? [file] : [];
+    if (list.length) {
+      registerFilesForStreaming(list);
+    }
+  }, [file, files]);
 
   const goToIndex = useCallback(
     (nextIdx) => {
@@ -348,6 +364,16 @@ export default function MediaPlayerModal({
         fileName: file.name,
         mimeType: file.mime_type || 'application/octet-stream',
       });
+      return;
+    }
+    if (
+      !downloadUrlOverride &&
+      typeof getDownloadUrl !== 'function' &&
+      file?.storage_type !== 'local' &&
+      !isDirectStreamSwReady()
+    ) {
+      e.preventDefault();
+      downloadTelegramFileFallback(file).catch(() => {});
     }
   };
 
@@ -789,6 +815,8 @@ export default function MediaPlayerModal({
                 </a>
                 <a
                   href={downloadUrl}
+                  download={file.name}
+                  onClick={handleDownloadClick}
                   className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold inline-flex items-center gap-1.5"
                 >
                   <Download className="w-3.5 h-3.5" />
@@ -813,6 +841,8 @@ export default function MediaPlayerModal({
             </div>
             <a
               href={downloadUrl}
+              download={file.name}
+              onClick={handleDownloadClick}
               className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold"
             >
               <Download className="w-4 h-4" />

@@ -1,9 +1,12 @@
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { v4: uuidv4 } = require('uuid');
 const { generateToken } = require('./crypto');
 
-const DATA_UPLOADS_DIR = path.resolve(__dirname, '../data/uploads');
+const DATA_UPLOADS_DIR = process.env.VERCEL
+  ? path.join(os.tmpdir(), 'teledrive-demo')
+  : path.resolve(__dirname, '../data/uploads');
 
 const DEMO_SVG_CONTENT = `<svg xmlns="http://www.w3.org/2000/svg" width="960" height="540" viewBox="0 0 960 540">
   <defs>

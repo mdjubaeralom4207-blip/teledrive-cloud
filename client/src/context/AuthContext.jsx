@@ -1,5 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { apiFetch } from '../api/client';
+import { clearBrowserTelegramState } from '../telegram/browserClient';
+import { clearBrowserStreamCaches } from '../telegram/browserStream';
 
 const AuthContext = createContext(null);
 const CACHED_USER_KEY = 'td_cached_user';
@@ -63,6 +65,8 @@ export function AuthProvider({ children }) {
     } catch {
       // ignore
     }
+    clearBrowserTelegramState();
+    clearBrowserStreamCaches();
     setUser(null);
   }, [setUser]);
 

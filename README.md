@@ -45,3 +45,26 @@ This repository includes a [`render.yaml`](./render.yaml) Blueprint for 1-click 
    - `APP_URL` = `https://your-app-name.onrender.com`
 5. Open your live site, create/verify your account, and link your Telegram account under **Account Settings → Telegram Integration**.
 6. *(Optional)* Add `https://your-app-name.onrender.com/api/health` to **UptimeRobot** or **cron-job.org** (free) every 10–14 minutes to prevent Render's 15-minute idle sleep.
+
+---
+
+## Deploying 100% Free to Vercel (Zero-Bandwidth Direct Browser MTProto)
+
+TeleDrive Cloud supports **Direct Browser ↔ Telegram MTProto** over secure WebSockets (`wss://*.web.telegram.org`) paired with a Service Worker HTTP 206 streaming bridge (`/tg-stream/*` & `/tg-download/*`). File uploads, downloads, 4K video streaming, channel syncing, and deletions go **directly between the user's browser and Telegram**, so the Vercel serverless backend only handles lightweight auth, folder, and Turso metadata APIs (~0 file bandwidth).
+
+1. Sign up or log in at **[vercel.com](https://vercel.com)** with GitHub (no credit card required).
+2. Click **Add New → Project** and import your `teledrive-cloud` repository (Vercel automatically reads [`vercel.json`](./vercel.json)).
+3. Add these Environment Variables from your `.env` under **Project Settings → Environment Variables**:
+   - `NODE_ENV` = `production`
+   - `APP_URL` = `https://your-project.vercel.app` (update after first deploy & redeploy)
+   - `TELEGRAM_API_ID`
+   - `TELEGRAM_API_HASH`
+   - `TELEGRAM_CHANNEL_ID`
+   - `TELEGRAM_OWNER_ID`
+   - `BREVO_API_KEY`
+   - `BREVO_SENDER_EMAIL`
+   - `TURSO_DATABASE_URL`
+   - `TURSO_AUTH_TOKEN`
+   - `JWT_SECRET` (optional, recommended)
+   - `SESSION_ENC_KEY` (optional, recommended 32+ chars)
+4. Click **Deploy** — your existing Turso data and Telegram sessions work immediately with zero sleep and 100 GB/month static/API allowance.

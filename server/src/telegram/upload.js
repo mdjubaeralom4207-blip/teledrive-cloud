@@ -12,9 +12,15 @@ const { generateToken } = require('../crypto');
 const { getClientForUser, resetClientForUser, resolveEntityWithFallback } = require('./manager');
 
 const TMP_DIR = path.join(os.tmpdir(), 'teledrive-uploads');
-const LOCAL_STORAGE_DIR = path.resolve(__dirname, '../../data/uploads');
-fs.mkdirSync(TMP_DIR, { recursive: true });
-fs.mkdirSync(LOCAL_STORAGE_DIR, { recursive: true });
+const LOCAL_STORAGE_DIR = process.env.VERCEL
+  ? path.join(os.tmpdir(), 'teledrive-data-uploads')
+  : path.resolve(__dirname, '../../data/uploads');
+try {
+  fs.mkdirSync(TMP_DIR, { recursive: true });
+  fs.mkdirSync(LOCAL_STORAGE_DIR, { recursive: true });
+} catch {
+  // May run on read-only filesystem during static init; directories are created lazily when needed
+}
 
 const TG_PART_SIZE = 512 * 1024; // 512 KB per MTProto part
 const DEFAULT_HTTP_CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB (8 * 512 KB)
@@ -333,6 +339,7 @@ async function initUpload({ userId, folderId, name, size, mimeType, totalChunks,
   }
 
   // Local fallback (when Telegram is disconnected or 0-byte file)
+  await fs.promises.mkdir(TMP_DIR, { recursive: true });
   const tempPath = path.join(TMP_DIR, `${uploadId}-${safeName}`);
   await fs.promises.writeFile(tempPath, Buffer.alloc(0));
 
@@ -662,6 +669,7 @@ async function completeUpload(uploadId, userId = null, signal = null) {
         ],
       });
     } else {
+      await fs.promises.mkdir(LOCAL_STORAGE_DIR, { recursive: true });
       const stat = await fs.promises.stat(job.tempPath);
       const actualSize = stat.size ?? job.size;
       const destPath = path.join(LOCAL_STORAGE_DIR, `${fileId}-${job.name}`);

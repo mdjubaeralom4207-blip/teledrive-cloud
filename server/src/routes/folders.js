@@ -190,7 +190,8 @@ router.delete('/:id', async (req, res) => {
       args: [req.user.id, ...allFolderIds],
     });
 
-    const delRes = await permanentlyDeleteFiles(db, req.user.id, folderFilesRes.rows);
+    const skipTelegram = req.query.skipTelegram === '1' || req.body?.skipTelegram === true;
+    const delRes = await permanentlyDeleteFiles(db, req.user.id, folderFilesRes.rows, { skipTelegram });
 
     await db.execute({
       sql: `DELETE FROM folders WHERE user_id = ? AND id IN (${folderPlaceholders})`,

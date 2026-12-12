@@ -22,6 +22,14 @@ import {
 } from 'lucide-react';
 import { apiFetch } from '../api/client';
 import { useAuth } from '../context/AuthContext';
+import {
+  startPhoneAuthDirect,
+  verifyPhoneCodeDirect,
+  verifyTwoFactorPasswordDirect,
+  disconnectTelegramDirect,
+  listUserChannelsDirect,
+  setUserStorageTargetDirect,
+} from '../telegram/browserClient';
 import { useToast } from '../context/ToastContext';
 import { formatBytes, getInitials } from '../utils/format';
 import {
@@ -198,16 +206,13 @@ export default function SettingsPage() {
     }
   };
 
-  // Telegram MTProto handlers
+  // Telegram MTProto handlers (Direct Browser <-> Telegram WSS)
   const handleSendTgCode = async (e) => {
     e.preventDefault();
     setTgError('');
     setTgLoading(true);
     try {
-      await apiFetch('/account/telegram/send-code', {
-        method: 'POST',
-        body: { phoneNumber },
-      });
+      await startPhoneAuthDirect(phoneNumber);
       setTgStep('code');
       showToast('Verification code sent to your Telegram app!', 'success');
     } catch (err) {
@@ -222,10 +227,7 @@ export default function SettingsPage() {
     setTgError('');
     setTgLoading(true);
     try {
-      const res = await apiFetch('/account/telegram/verify-code', {
-        method: 'POST',
-        body: { code: tgCode },
-      });
+      const res = await verifyPhoneCodeDirect(tgCode);
       if (res.requires2FA) {
         setTgStep('2fa');
         showToast('2-Step Verification password is required', 'info');
@@ -247,10 +249,7 @@ export default function SettingsPage() {
     setTgError('');
     setTgLoading(true);
     try {
-      await apiFetch('/account/telegram/verify-2fa', {
-        method: 'POST',
-        body: { password: tg2faPassword },
-      });
+      await verifyTwoFactorPasswordDirect(tg2faPassword);
       await refreshUser();
       setTgStep('phone');
       setTgCode('');
@@ -266,7 +265,7 @@ export default function SettingsPage() {
   const handleDisconnectTg = async () => {
     setTgLoading(true);
     try {
-      await apiFetch('/account/telegram/disconnect', { method: 'POST' });
+      await disconnectTelegramDirect();
       await refreshUser();
       setChannels([]);
       showToast('Telegram account disconnected', 'info');
@@ -280,8 +279,8 @@ export default function SettingsPage() {
   const loadChannels = async () => {
     setChannelsLoading(true);
     try {
-      const res = await apiFetch('/account/telegram/channels');
-      setChannels(res.channels || []);
+      const list = await listUserChannelsDirect();
+      setChannels(list || []);
     } catch {
       // ignore if disconnected
     } finally {
@@ -292,10 +291,7 @@ export default function SettingsPage() {
   const handleSelectTarget = async (chatId, chatTitle) => {
     setSavingTarget(true);
     try {
-      const res = await apiFetch('/account/telegram/storage-target', {
-        method: 'POST',
-        body: { chatId, chatTitle },
-      });
+      const res = await setUserStorageTargetDirect({ chatId, chatTitle });
       await refreshUser();
       setManualChatId('');
       showToast(`Upload destination set to "${res.storageChatTitle}"`, 'success');
