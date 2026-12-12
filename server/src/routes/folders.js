@@ -44,6 +44,20 @@ router.get('/', async (req, res) => {
   }
 });
 
+router.get('/all', async (req, res) => {
+  try {
+    const db = getDb();
+    const result = await db.execute({
+      sql: 'SELECT id, parent_id, name, color FROM folders WHERE user_id = ? AND is_trashed = 0 ORDER BY name ASC',
+      args: [req.user.id],
+    });
+    res.json({ folders: result.rows });
+  } catch (err) {
+    console.error('[Folders] List all error:', err);
+    res.status(500).json({ error: 'Failed to load all folders' });
+  }
+});
+
 router.get('/:id/breadcrumbs', async (req, res) => {
   try {
     const db = getDb();
@@ -73,7 +87,12 @@ router.get('/:id/breadcrumbs', async (req, res) => {
 router.post('/', async (req, res) => {
   try {
     const name = String(req.body.name || '').trim();
-    const color = String(req.body.color || '#2563eb').trim();
+    const color =
+      req.body.color === undefined
+        ? '#2563eb'
+        : req.body.color
+        ? String(req.body.color).trim()
+        : '';
     const parentId = req.body.parentId ? String(req.body.parentId) : null;
 
     if (!name) {
@@ -127,7 +146,7 @@ router.patch('/:id', async (req, res) => {
     }
     if (req.body.color !== undefined) {
       updates.push('color = ?');
-      args.push(String(req.body.color));
+      args.push(req.body.color ? String(req.body.color).trim() : '');
     }
     if (req.body.is_starred !== undefined) {
       updates.push('is_starred = ?');
@@ -139,8 +158,25 @@ router.patch('/:id', async (req, res) => {
       args.push(trashed, trashed ? new Date().toISOString() : null);
     }
     if (req.body.parent_id !== undefined) {
+      const targetParentId = req.body.parent_id ? String(req.body.parent_id) : null;
+      if (targetParentId) {
+        if (targetParentId === String(req.params.id)) {
+          return res.status(400).json({ error: 'Cannot move a folder into itself' });
+        }
+        const destCheck = await db.execute({
+          sql: 'SELECT id FROM folders WHERE id = ? AND user_id = ? AND is_trashed = 0',
+          args: [targetParentId, req.user.id],
+        });
+        if (!destCheck.rows[0]) {
+          return res.status(404).json({ error: 'Destination folder not found' });
+        }
+        const subtree = await collectFolderTreeIds(db, req.user.id, [req.params.id]);
+        if (subtree.includes(targetParentId)) {
+          return res.status(400).json({ error: 'Cannot move a folder into one of its own subfolders' });
+        }
+      }
       updates.push('parent_id = ?');
-      args.push(req.body.parent_id || null);
+      args.push(targetParentId);
     }
 
     if (updates.length > 0) {

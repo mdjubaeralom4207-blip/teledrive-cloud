@@ -954,16 +954,18 @@ export function UploadProvider({ children }) {
     [pumpQueue]
   );
 
-  const startUploads = useCallback(
-    async (fileList, folderId = null) => {
-      const files = Array.from(fileList || []);
-      if (files.length === 0) return;
+  const enqueueWithDuplicateCheck = useCallback(
+    async (items, defaultFolderId = null) => {
+      if (!items || items.length === 0) return;
 
       let dupMap = new Map();
       try {
         const res = await apiFetch('/files/check-duplicates', {
           method: 'POST',
-          body: { folderId: folderId || null, names: files.map((f) => f.name) },
+          body: {
+            folderId: defaultFolderId || null,
+            names: items.map((item) => item.file.name),
+          },
         });
         for (const d of res.duplicateFiles || []) {
           dupMap.set(String(d.name).toLowerCase(), d);
@@ -974,24 +976,31 @@ export function UploadProvider({ children }) {
 
       const normalItems = [];
       const conflictJobs = [];
-      for (const file of files) {
+      for (const item of items) {
+        const { file, folderId, displayPath } = item;
         const match = dupMap.get(file.name.toLowerCase());
         if (match) {
           const localId = `conflict_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-          webConflictMetaRef.current.set(localId, {
+          const conflictInfo = {
             type: 'file',
-            file,
-            folderId: folderId || null,
-            displayPath: file.name,
             existingId: match.id,
             existingName: match.existingName || file.name,
             existingSize: Number(match.size || 0),
+            existingFolderId: match.existingFolderId || null,
+            existingFolderName: match.existingFolderName || 'My Drive (Root)',
+            sameFolder: Boolean(match.sameFolder),
             suggestedName: match.suggestedName || file.name,
+          };
+          webConflictMetaRef.current.set(localId, {
+            ...conflictInfo,
+            file,
+            folderId: folderId || null,
+            displayPath: displayPath || file.name,
           });
           conflictJobs.push({
             localId,
             name: file.name,
-            displayPath: file.name,
+            displayPath: displayPath || file.name,
             size: file.size,
             uploadedBytes: 0,
             percent: 0,
@@ -999,20 +1008,14 @@ export function UploadProvider({ children }) {
             speedBps: 0,
             etaSec: 0,
             status: 'conflict',
-            phase: 'Duplicate file detected — Choose action',
+            phase: `Duplicate in "${conflictInfo.existingFolderName}" — Choose action`,
             error: null,
             uploadId: null,
             file: null,
-            conflict: {
-              type: 'file',
-              existingId: match.id,
-              existingName: match.existingName || file.name,
-              existingSize: Number(match.size || 0),
-              suggestedName: match.suggestedName || file.name,
-            },
+            conflict: conflictInfo,
           });
         } else {
-          normalItems.push({ file, folderId: folderId || null, displayPath: file.name });
+          normalItems.push(item);
         }
       }
 
@@ -1023,13 +1026,29 @@ export function UploadProvider({ children }) {
         setQueue((prev) => [...conflictJobs, ...prev]);
         setIsModalOpen(true);
         showToast(
-          `${conflictJobs.length} duplicate file(s) paused — Rename, Replace, or Remove`,
+          normalItems.length > 0
+            ? `${conflictJobs.length} duplicate(s) paused — Replace (Instant) or Rename. ${normalItems.length} new file(s) uploading.`
+            : `${conflictJobs.length} duplicate file(s) found — Replace (Instant) or Rename.`,
           'info',
           5000
         );
       }
     },
     [enqueueItems, showToast]
+  );
+
+  const startUploads = useCallback(
+    async (fileList, folderId = null) => {
+      const files = Array.from(fileList || []);
+      if (files.length === 0) return;
+      const items = files.map((file) => ({
+        file,
+        folderId: folderId || null,
+        displayPath: file.name,
+      }));
+      await enqueueWithDuplicateCheck(items, folderId);
+    },
+    [enqueueWithDuplicateCheck]
   );
 
   const startFolderUpload = useCallback(
@@ -1145,12 +1164,12 @@ export function UploadProvider({ children }) {
           items.push({ file, folderId: targetFolderId, displayPath: relPath });
         }
         notifyComplete(null);
-        enqueueItems(items);
+        await enqueueWithDuplicateCheck(items, rootParentFolderId);
       } catch (err) {
         showToast(err.message || 'Failed to prepare folder upload', 'error');
       }
     },
-    [apiFetchWithRetry, enqueueItems, notifyComplete, showToast]
+    [apiFetchWithRetry, enqueueWithDuplicateCheck, notifyComplete, showToast]
   );
 
   const pauseJob = useCallback(
@@ -1354,12 +1373,31 @@ export function UploadProvider({ children }) {
       if (meta.type === 'file') {
         try {
           if (action === 'replace' && meta.existingId) {
-            updateJob(localId, { phase: 'Removing existing file...' });
-            const delRes = await apiFetch(`/files/${meta.existingId}?skipTelegram=1`, { method: 'DELETE' });
-            if (delRes?.telegramRefs?.length > 0) {
-              await deleteTelegramMessagesDirect(delRes.telegramRefs).catch(() => {});
+            updateJob(localId, { phase: 'Replacing instantly...' });
+            const repRes = await apiFetch(`/files/${meta.existingId}/instant-replace`, {
+              method: 'POST',
+              body: { folderId: meta.folderId || null, name: meta.file.name },
+            });
+            if (repRes?.file) {
+              registerFilesForStreaming([repRes.file]);
             }
-            notifyComplete(null);
+            webConflictMetaRef.current.delete(localId);
+            updateJob(localId, {
+              name: repRes?.file?.name || meta.file.name,
+              displayPath: meta.displayPath || meta.file.name,
+              status: 'done',
+              phase: 'Replaced successfully (no re-upload)',
+              percent: 100,
+              uploadedBytes: meta.file.size,
+              cloudPercent: 100,
+              speedBps: 0,
+              conflict: null,
+              error: null,
+              file: repRes?.file || null,
+            });
+            notifyComplete(repRes?.file || null);
+            showToast(`"${meta.file.name}" replaced successfully! (No re-upload needed)`, 'success');
+            return;
           }
           const finalName =
             action === 'rename'

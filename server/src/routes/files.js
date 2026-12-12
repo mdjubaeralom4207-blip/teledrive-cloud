@@ -560,10 +560,15 @@ router.post('/check-duplicates', async (req, res) => {
 
     if (rawNames.length > 0) {
       const resRows = await db.execute({
-        sql: folderId
-          ? 'SELECT id, name, size FROM files WHERE user_id = ? AND is_trashed = 0 AND folder_id = ? ORDER BY created_at DESC'
-          : 'SELECT id, name, size FROM files WHERE user_id = ? AND is_trashed = 0 AND folder_id IS NULL ORDER BY created_at DESC',
-        args: folderId ? [req.user.id, folderId] : [req.user.id],
+        sql: `SELECT f.id, f.name, f.size, f.folder_id, fl.name AS folder_name
+              FROM files f
+              LEFT JOIN folders fl ON fl.id = f.folder_id
+              WHERE f.user_id = ? AND f.is_trashed = 0
+                AND (f.folder_id IS NULL OR fl.is_trashed = 0)
+              ORDER BY
+                CASE WHEN (f.folder_id = ? OR (? IS NULL AND f.folder_id IS NULL)) THEN 0 ELSE 1 END,
+                f.created_at DESC`,
+        args: [req.user.id, folderId, folderId],
       });
       const existingMap = new Map();
       const existingLowerSet = new Set();
@@ -583,6 +588,9 @@ router.post('/check-duplicates', async (req, res) => {
             name: raw,
             existingName: match.name,
             size: Number(match.size || 0),
+            existingFolderId: match.folder_id || null,
+            existingFolderName: match.folder_name || 'My Drive (Root)',
+            sameFolder: String(match.folder_id || '') === String(folderId || ''),
             suggestedName: computeUniqueName(raw, existingLowerSet, false),
           });
         }
@@ -746,6 +754,48 @@ router.delete('/trash/empty', async (req, res) => {
   } catch (err) {
     console.error('[EmptyTrash] Error:', err);
     res.status(500).json({ error: 'Failed to empty trash' });
+  }
+});
+
+router.post('/:id/instant-replace', async (req, res) => {
+  try {
+    const db = getDb();
+    const existing = await db.execute({
+      sql: 'SELECT * FROM files WHERE id = ? AND user_id = ? AND is_trashed = 0',
+      args: [req.params.id, req.user.id],
+    });
+    const file = existing.rows[0];
+    if (!file) {
+      return res.status(404).json({ error: 'Existing file not found' });
+    }
+
+    const targetFolderId = req.body?.folderId ? String(req.body.folderId) : null;
+    if (targetFolderId) {
+      const fCheck = await db.execute({
+        sql: 'SELECT id FROM folders WHERE id = ? AND user_id = ? AND is_trashed = 0',
+        args: [targetFolderId, req.user.id],
+      });
+      if (!fCheck.rows[0]) {
+        return res.status(404).json({ error: 'Target folder not found' });
+      }
+    }
+
+    const cleanName = req.body?.name ? String(req.body.name).trim() : file.name;
+    if (!cleanName) {
+      return res.status(400).json({ error: 'File name cannot be empty' });
+    }
+
+    const now = new Date().toISOString();
+    await db.execute({
+      sql: 'UPDATE files SET folder_id = ?, name = ?, created_at = ? WHERE id = ? AND user_id = ?',
+      args: [targetFolderId, cleanName, now, file.id, req.user.id],
+    });
+
+    const updated = await db.execute({ sql: 'SELECT * FROM files WHERE id = ?', args: [file.id] });
+    res.json({ ok: true, file: updated.rows[0], replacedInstantly: true });
+  } catch (err) {
+    console.error('[Files] Instant replace error:', err);
+    res.status(500).json({ error: 'Failed to instant-replace file' });
   }
 });
 

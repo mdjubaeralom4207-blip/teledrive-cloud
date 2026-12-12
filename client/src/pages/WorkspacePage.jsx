@@ -35,6 +35,8 @@ import {
   Square,
   X,
   AlertTriangle,
+  Scissors,
+  ClipboardPaste,
 } from 'lucide-react';
 import Sidebar from '../components/Sidebar';
 import MobileBottomNav from '../components/MobileBottomNav';
@@ -132,8 +134,10 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
   const [playerFile, setPlayerFile] = useState(null);
   const [shareTarget, setShareTarget] = useState(null); // { item, kind }
   const [renameTarget, setRenameTarget] = useState(null);
-  const [moveTarget, setMoveTarget] = useState(null); // { file, bulkFileIds }
+  const [moveTarget, setMoveTarget] = useState(null); // { file, folder, bulkFileIds }
   const [infoFile, setInfoFile] = useState(null);
+  const [clipboard, setClipboard] = useState(null); // { type: 'file' | 'folder' | 'bulk', file?, folder?, fileIds?, label }
+  const [pasting, setPasting] = useState(false);
 
   const goToLocation = useCallback(
     (nextSection, nextFolderId = null) => {
@@ -341,6 +345,81 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
       return next;
     });
   };
+
+  const currentDestLabel =
+    breadcrumbs.length > 0 ? breadcrumbs[breadcrumbs.length - 1].name : 'My Drive (Root)';
+
+  const startCut = useCallback(
+    (payload) => {
+      setClipboard(payload);
+      setSelectMode(false);
+      setSelectedIds(new Set());
+      showToast(`Cut "${payload.label}" — open any folder and tap Paste Here`, 'info');
+    },
+    [showToast]
+  );
+
+  const handlePasteHere = useCallback(async () => {
+    if (!clipboard || pasting) return;
+    if (section !== 'drive') {
+      goToLocation('drive', null);
+      showToast('Switched to My Drive — tap Paste Here or open a folder', 'info');
+      return;
+    }
+
+    setPasting(true);
+    try {
+      const destId = currentFolderId || null;
+      if (clipboard.type === 'file' && clipboard.file) {
+        await apiFetch(`/files/${clipboard.file.id}`, {
+          method: 'PATCH',
+          body: { folder_id: destId },
+        });
+      } else if (clipboard.type === 'folder' && clipboard.folder) {
+        await apiFetch(`/folders/${clipboard.folder.id}`, {
+          method: 'PATCH',
+          body: { parent_id: destId },
+        });
+      } else if (clipboard.type === 'bulk' && clipboard.fileIds?.length) {
+        await apiFetch('/files/bulk', {
+          method: 'POST',
+          body: { fileIds: clipboard.fileIds, action: 'move', folderId: destId },
+        });
+      }
+      showToast(`Moved "${clipboard.label}" to ${currentDestLabel}`, 'success');
+      setClipboard(null);
+      reloadFresh();
+    } catch (err) {
+      showToast(err.message || 'Paste / move failed', 'error');
+    } finally {
+      setPasting(false);
+    }
+  }, [clipboard, pasting, section, currentFolderId, currentDestLabel, goToLocation, reloadFresh, showToast]);
+
+  // Ctrl+X / Ctrl+V Cut & Paste shortcuts
+  useEffect(() => {
+    const onCutPasteKey = (e) => {
+      const tag = document.activeElement?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'x') {
+        if (selectMode && selectedIds.size > 0) {
+          e.preventDefault();
+          startCut({
+            type: 'bulk',
+            fileIds: Array.from(selectedIds),
+            label: `${selectedIds.size} file(s)`,
+          });
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+        if (clipboard) {
+          e.preventDefault();
+          handlePasteHere();
+        }
+      }
+    };
+    window.addEventListener('keydown', onCutPasteKey);
+    return () => window.removeEventListener('keydown', onCutPasteKey);
+  }, [selectMode, selectedIds, clipboard, startCut, handlePasteHere]);
 
   const handleBulkAction = async (action) => {
     const fileIds = Array.from(selectedIds);
@@ -855,8 +934,10 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
                     >
                       <div className="flex items-start justify-between mb-3">
                         <Folder
-                          className="w-7 h-7 fill-current"
-                          style={{ color: folder.color || '#2563eb' }}
+                          className={`w-7 h-7 fill-current ${
+                            folder.color ? '' : 'text-slate-400 dark:text-slate-500'
+                          }`}
+                          style={folder.color ? { color: folder.color } : undefined}
                         />
                         <button
                           onClick={(e) => {
@@ -873,10 +954,12 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
                       </div>
                       <div className="flex items-center justify-between mt-1">
                         <span className="text-[11px] text-slate-400">Folder</span>
-                        <span
-                          className="w-2 h-2 rounded-full"
-                          style={{ backgroundColor: folder.color || '#2563eb' }}
-                        />
+                        {folder.color ? (
+                          <span
+                            className="w-2 h-2 rounded-full"
+                            style={{ backgroundColor: folder.color }}
+                          />
+                        ) : null}
                       </div>
 
                       {openMenuKey === menuKey && (
@@ -937,7 +1020,27 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
                                 className="w-full px-3.5 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2"
                               >
                                 <Pencil className="w-3.5 h-3.5 text-slate-400" />
-                                Rename
+                                Rename / Color
+                              </button>
+                              <button
+                                onClick={() => {
+                                  setOpenMenuKey(null);
+                                  setMoveTarget({ folder });
+                                }}
+                                className="w-full px-3.5 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2"
+                              >
+                                <FolderInput className="w-3.5 h-3.5 text-slate-400" />
+                                Move to...
+                              </button>
+                              <button
+                                onClick={() => {
+                                  setOpenMenuKey(null);
+                                  startCut({ type: 'folder', folder, label: folder.name });
+                                }}
+                                className="w-full px-3.5 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2"
+                              >
+                                <Scissors className="w-3.5 h-3.5 text-amber-500" />
+                                Cut (Paste anywhere)
                               </button>
                               <button
                                 onClick={() => {
@@ -1136,6 +1239,16 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
                                 >
                                   <FolderInput className="w-3.5 h-3.5 text-slate-500" />
                                   Move to...
+                                </button>
+                                <button
+                                  onClick={() => {
+                                    setOpenMenuKey(null);
+                                    startCut({ type: 'file', file, label: file.name });
+                                  }}
+                                  className="w-full px-3.5 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2.5"
+                                >
+                                  <Scissors className="w-3.5 h-3.5 text-amber-500" />
+                                  Cut (Paste anywhere)
                                 </button>
                                 <button
                                   onClick={() => {
@@ -1347,6 +1460,19 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
                 Move
               </button>
               <button
+                onClick={() =>
+                  startCut({
+                    type: 'bulk',
+                    fileIds: Array.from(selectedIds),
+                    label: `${selectedIds.size} file(s)`,
+                  })
+                }
+                className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 shrink-0 inline-flex items-center gap-1"
+              >
+                <Scissors className="w-3 h-3" />
+                Cut
+              </button>
+              <button
                 onClick={() => handleBulkAction('trash')}
                 className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 shrink-0"
               >
@@ -1359,6 +1485,38 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
               setSelectMode(false);
               setSelectedIds(new Set());
             }}
+            className="p-1 text-slate-400 hover:text-white shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Floating Cut & Paste Bar (Phone / PC Explorer style) */}
+      {clipboard && (
+        <div className="fixed bottom-20 lg:bottom-6 left-1/2 -translate-x-1/2 z-40 px-3.5 py-2.5 rounded-2xl bg-slate-900/95 text-white border border-amber-500/50 shadow-2xl flex items-center gap-2.5 text-xs max-w-[95vw] backdrop-blur-md">
+          <Scissors className="w-4 h-4 text-amber-400 shrink-0" />
+          <div className="min-w-0 max-w-[180px] sm:max-w-[260px]">
+            <div className="font-semibold truncate">Cut: {clipboard.label}</div>
+            <div className="text-[10px] text-slate-300 truncate">
+              {section === 'drive'
+                ? `Target: ${currentDestLabel}`
+                : 'Go to My Drive or any folder to paste'}
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={pasting}
+            onClick={handlePasteHere}
+            className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-semibold shrink-0 inline-flex items-center gap-1.5 disabled:opacity-50 transition"
+          >
+            <ClipboardPaste className="w-3.5 h-3.5" />
+            {pasting ? 'Moving...' : 'Paste Here'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setClipboard(null)}
+            title="Cancel cut"
             className="p-1 text-slate-400 hover:text-white shrink-0"
           >
             <X className="w-4 h-4" />
@@ -1454,8 +1612,14 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
 
       <MoveModal
         file={moveTarget?.file}
+        folder={moveTarget?.folder}
         bulkFileIds={moveTarget?.bulkFileIds}
+        initialFolderId={currentFolderId}
         onClose={() => setMoveTarget(null)}
+        onStartCut={(payload) => {
+          setMoveTarget(null);
+          startCut(payload);
+        }}
         onMoved={() => {
           setSelectedIds(new Set());
           setSelectMode(false);

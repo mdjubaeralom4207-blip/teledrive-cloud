@@ -329,7 +329,7 @@ export default function UploadModal({ open, onClose, folderId }) {
                     onClick={() => resolveAllConflicts('replace')}
                     className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold"
                   >
-                    Replace All
+                    Replace All (Instant)
                   </button>
                   <button
                     type="button"
@@ -449,7 +449,9 @@ export default function UploadModal({ open, onClose, folderId }) {
                 {isConflict ? (
                   <div className="space-y-2 pt-1">
                     <div className="text-[11px] text-amber-800 dark:text-amber-300">
-                      Already exists in destination — upload is paused. Choose an action:
+                      {job.conflict?.type === 'folder'
+                        ? 'Folder already exists in destination — upload is paused. Choose an action:'
+                        : `Already exists in "${job.conflict?.existingFolderName || 'My Drive (Root)'}" — Replace instantly (no re-upload) or Rename:`}
                     </div>
                     <input
                       type="text"
@@ -473,7 +475,7 @@ export default function UploadModal({ open, onClose, folderId }) {
                         onClick={() => resolveConflict(job.localId, 'replace')}
                         className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-semibold"
                       >
-                        Replace Existing
+                        {job.conflict?.type === 'folder' ? 'Replace Existing' : 'Replace (Instant)'}
                       </button>
                       <button
                         type="button"

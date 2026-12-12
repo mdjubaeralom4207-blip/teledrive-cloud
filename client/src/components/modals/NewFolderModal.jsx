@@ -1,18 +1,8 @@
 import React, { useState } from 'react';
-import { X, FolderPlus } from 'lucide-react';
+import { X, FolderPlus, Ban } from 'lucide-react';
 import { apiFetch } from '../../api/client';
 import { useToast } from '../../context/ToastContext';
-
-const FOLDER_COLORS = [
-  '#2563eb', // Blue
-  '#06b6d4', // Cyan
-  '#10b981', // Emerald
-  '#8b5cf6', // Purple
-  '#f59e0b', // Amber
-  '#ef4444', // Red
-  '#ec4899', // Pink
-  '#64748b', // Slate
-];
+import { FOLDER_COLORS } from '../../utils/folderColors';
 
 export default function NewFolderModal({ open, onClose, parentId, onCreated }) {
   const { showToast } = useToast();
@@ -81,6 +71,16 @@ export default function NewFolderModal({ open, onClose, parentId, onCreated }) {
               Folder Color
             </label>
             <div className="flex items-center gap-2.5 flex-wrap">
+              <button
+                type="button"
+                onClick={() => setColor('')}
+                title="No color"
+                className={`w-7 h-7 rounded-full border border-slate-300 dark:border-slate-600 bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-300 transition flex items-center justify-center ${
+                  color === '' ? 'ring-2 ring-offset-2 ring-blue-500 scale-110' : 'opacity-85 hover:opacity-100'
+                }`}
+              >
+                <Ban className="w-3.5 h-3.5" />
+              </button>
               {FOLDER_COLORS.map((c) => (
                 <button
                   key={c}
