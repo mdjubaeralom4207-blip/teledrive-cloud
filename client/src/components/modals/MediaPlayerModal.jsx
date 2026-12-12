@@ -18,10 +18,15 @@ import {
   ChevronRight,
 } from 'lucide-react';
 import { formatBytes, formatDuration, getFileKind } from '../../utils/format';
-import { isNativeApp, nativeStartDownload } from '../../utils/nativeBridge';
+import {
+  isNativeApp,
+  nativeStartDownload,
+  hasNativeDirectDownload,
+} from '../../utils/nativeBridge';
 import {
   registerFilesForStreaming,
   downloadTelegramFileFallback,
+  downloadTelegramFileToNative,
 } from '../../telegram/browserStream';
 import {
   getDirectStreamUrl,
@@ -359,6 +364,17 @@ export default function MediaPlayerModal({
   const handleDownloadClick = (e) => {
     if (isNativeApp()) {
       e.preventDefault();
+      if (
+        !downloadUrlOverride &&
+        typeof getDownloadUrl !== 'function' &&
+        file?.storage_type !== 'local'
+      ) {
+        const dlFn = hasNativeDirectDownload()
+          ? downloadTelegramFileToNative
+          : downloadTelegramFileFallback;
+        dlFn(file).catch(() => {});
+        return;
+      }
       nativeStartDownload({
         url: downloadUrl,
         fileName: file.name,

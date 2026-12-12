@@ -50,19 +50,19 @@ const MOBILE_FEATURES = [
 
 export default function AndroidApkPage() {
   const [apkInfo, setApkInfo] = useState({
-    version: '2.2',
+    version: '2.4',
     downloadUrl: '/api/apk/download',
     releasesUrl: 'https://github.com/mdjubaeralom4207-blip/teledrive-cloud/releases/latest',
   });
 
   useEffect(() => {
-    document.title = 'Download TeleDrive Cloud Android APK (v2.2) — Unlimited Telegram Cloud Drive';
+    document.title = 'Download TeleDrive Cloud Android APK (v2.4) — Unlimited Telegram Cloud Drive';
     fetch('/api/apk/info')
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (data?.downloadUrl) {
           setApkInfo({
-            version: data.version || '2.2',
+            version: data.version || '2.4',
             downloadUrl: '/api/apk/download',
             releasesUrl:
               data.releasesUrl ||

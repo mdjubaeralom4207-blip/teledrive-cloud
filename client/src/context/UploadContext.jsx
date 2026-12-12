@@ -574,8 +574,8 @@ export function UploadProvider({ children }) {
         await waitIfPausedAndEnsureSlot(localId, 'Generating thumbnail & metadata...');
         const { thumbnail, duration } = await extractMediaMeta(file);
 
-        const cfg = !isNativeApp() ? await fetchClientConfig().catch(() => null) : null;
-        if (!isNativeApp() && cfg && !cfg.isDemo) {
+        const cfg = await fetchClientConfig().catch(() => null);
+        if (cfg && !cfg.isDemo) {
           if (!cfg.connected || !cfg.sessionString) {
             throw new Error(
               'Please connect your Telegram account in Account Settings -> Telegram Integration before uploading.'
@@ -588,6 +588,14 @@ export function UploadProvider({ children }) {
             `Uploading ${effectiveName}...`,
             `upload-${localId}`
           );
+          if (isNativeApp()) {
+            nativeStartNotice({
+              jobId: localId,
+              title: `Uploading ${effectiveName}`,
+              text: 'Connecting directly to Telegram...',
+              progress: 0,
+            });
+          }
 
           let lastDirectNotifPct = -25;
           const partConcurrency = maxConcurrentUploadsRef.current >= 3 ? 1 : CHUNK_CONCURRENCY;
@@ -612,6 +620,24 @@ export function UploadProvider({ children }) {
                   `${effectiveName} (${Math.round((speedBps / (1024 * 1024)) * 10) / 10} MB/s)`,
                   `upload-${localId}`
                 );
+              }
+              if (isNativeApp() && !pausedRef.current.has(localId)) {
+                const nowTs = Date.now();
+                const lastTs = lastNativeNoticeMapRef.current.get(localId) || 0;
+                if (nowTs - lastTs > 600) {
+                  lastNativeNoticeMapRef.current.set(localId, nowTs);
+                  const mbDone = (uploadedBytes / (1024 * 1024)).toFixed(1);
+                  const mbTotal = (file.size / (1024 * 1024)).toFixed(1);
+                  const mbSpeed = (speedBps / (1024 * 1024)).toFixed(1);
+                  nativeUpdateNotice({
+                    jobId: localId,
+                    title: `Uploading ${effectiveName}`,
+                    text: `${pct}% • ${mbDone} / ${mbTotal} MB (${mbSpeed} MB/s)`,
+                    progress: pct,
+                    indeterminate: false,
+                    isPaused: false,
+                  });
+                }
               }
               updateJob(localId, {
                 uploadedBytes,
@@ -642,6 +668,14 @@ export function UploadProvider({ children }) {
             `${effectiveName} is saved to TeleDrive Cloud.`,
             `upload-${localId}`
           );
+          if (isNativeApp()) {
+            lastNativeNoticeMapRef.current.delete(localId);
+            nativeFinishNotice({
+              jobId: localId,
+              title: 'Upload Complete ✓',
+              text: `${effectiveName} saved to TeleDrive Cloud`,
+            });
+          }
           return;
         }
 

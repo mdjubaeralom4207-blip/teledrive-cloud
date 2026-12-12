@@ -186,3 +186,34 @@ export async function nativeResolveUploadConflict({ jobId, action, newName = '' 
     return false;
   }
 }
+
+export function hasNativeDirectDownload() {
+  const plugin = getPlugin();
+  return Boolean(plugin && typeof plugin.beginDirectDownload === 'function');
+}
+
+export async function nativeBeginDirectDownload({ fileName, mimeType = 'application/octet-stream' }) {
+  const plugin = getPlugin();
+  if (!plugin || typeof plugin.beginDirectDownload !== 'function') {
+    throw new Error('Native direct download is unavailable in this APK version');
+  }
+  return plugin.beginDirectDownload({ fileName, mimeType });
+}
+
+export async function nativeAppendDirectDownloadChunk({ downloadId, base64Data }) {
+  const plugin = getPlugin();
+  if (!plugin || typeof plugin.appendDirectDownloadChunk !== 'function') {
+    throw new Error('Native direct download is unavailable');
+  }
+  return plugin.appendDirectDownloadChunk({ downloadId, base64Data });
+}
+
+export async function nativeFinishDirectDownload({ downloadId, success = true }) {
+  const plugin = getPlugin();
+  if (!plugin || typeof plugin.finishDirectDownload !== 'function') return;
+  try {
+    await plugin.finishDirectDownload({ downloadId, success });
+  } catch {
+    // ignore
+  }
+}

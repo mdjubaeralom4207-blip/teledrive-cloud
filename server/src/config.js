@@ -18,7 +18,7 @@ const TURSO_AUTH_TOKEN = (process.env.TURSO_AUTH_TOKEN || '').trim();
 const PORT = parseInt(process.env.PORT || '7860', 10);
 const APP_URL = (process.env.APP_URL || `http://localhost:${PORT}`).replace(/\/+$/, '');
 const NODE_ENV = process.env.NODE_ENV || 'development';
-const APK_VERSION = (process.env.APK_VERSION || '2.3').trim();
+const APK_VERSION = (process.env.APK_VERSION || '2.4').trim();
 const APK_RELEASES_URL = (
   process.env.APK_RELEASES_URL ||
   'https://github.com/mdjubaeralom4207-blip/teledrive-cloud/releases/latest'

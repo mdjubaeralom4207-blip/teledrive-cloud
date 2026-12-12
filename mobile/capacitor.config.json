@@ -3,12 +3,12 @@
   "appName": "TeleDrive Cloud",
   "webDir": "www",
   "server": {
-    "url": "https://teledrive-cloud.onrender.com",
+    "url": "https://teledrive-cloud-ci5y.vercel.app",
     "cleartext": false,
     "androidScheme": "https",
     "allowNavigation": [
-      "teledrive-cloud.onrender.com",
-      "*.onrender.com"
+      "teledrive-cloud-ci5y.vercel.app",
+      "*.vercel.app"
     ]
   },
   "android": {

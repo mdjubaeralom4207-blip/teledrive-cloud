@@ -1017,7 +1017,7 @@ public class UploadForegroundService extends Service {
             String cookies = intent.getStringExtra("cookies");
             String baseUrl = intent.getStringExtra("baseUrl");
             if (baseUrl == null || baseUrl.isEmpty()) {
-                baseUrl = "https://teledrive-cloud.onrender.com";
+                baseUrl = "https://teledrive-cloud-ci5y.vercel.app";
             }
 
             if (uris == null || uris.isEmpty()) {
@@ -1110,7 +1110,7 @@ public class UploadForegroundService extends Service {
             final String cookies = intent.getStringExtra("cookies");
             String baseUrl = intent.getStringExtra("baseUrl");
             if (baseUrl == null || baseUrl.isEmpty()) {
-                baseUrl = "https://teledrive-cloud.onrender.com";
+                baseUrl = "https://teledrive-cloud-ci5y.vercel.app";
             }
             if (treeUri == null) {
                 syncForegroundState(false);

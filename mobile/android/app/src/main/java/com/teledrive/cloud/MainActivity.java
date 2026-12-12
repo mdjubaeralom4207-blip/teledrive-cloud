@@ -33,7 +33,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class MainActivity extends BridgeActivity {
-    private static final String BASE_URL = "https://teledrive-cloud.onrender.com";
+    private static final String BASE_URL = "https://teledrive-cloud-ci5y.vercel.app";
     private static final String EXTRA_SHARE_HANDLED = "td_share_handled";
     private static volatile String lastShareSignature = "";
     private static volatile long lastShareTimeMs = 0L;
@@ -205,6 +205,10 @@ public class MainActivity extends BridgeActivity {
     private void setupNativeDownloadListener() {
         if (bridge == null || bridge.getWebView() == null) return;
         bridge.getWebView().setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) -> {
+            if (url == null || url.startsWith("blob:") || url.startsWith("data:")
+                    || url.contains("/tg-download/") || url.contains("/tg-stream/")) {
+                return;
+            }
             try {
                 String cookies = CookieManager.getInstance().getCookie(url);
                 if (cookies == null || cookies.isEmpty()) {

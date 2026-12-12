@@ -3,13 +3,19 @@ package com.teledrive.cloud;
 import android.Manifest;
 import android.app.Activity;
 import android.content.ClipData;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
 import android.provider.DocumentsContract;
+import android.provider.MediaStore;
+import android.util.Base64;
 import android.webkit.CookieManager;
+import android.widget.Toast;
 
 import androidx.activity.result.ActivityResult;
 import androidx.core.app.ActivityCompat;
@@ -22,11 +28,25 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
 import java.util.ArrayList;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 @CapacitorPlugin(name = "TeleDriveNative")
 public class TeleDriveNativePlugin extends Plugin {
-    private static final String BASE_URL = "https://teledrive-cloud.onrender.com";
+    private static final String BASE_URL = "https://teledrive-cloud-ci5y.vercel.app";
+
+    private static class DirectDownloadHandle {
+        OutputStream out;
+        Uri mediaUri;
+        File legacyFile;
+        String fileName;
+    }
+
+    private static final ConcurrentHashMap<String, DirectDownloadHandle> directDownloads = new ConcurrentHashMap<>();
 
     private void startServiceCompat(Intent intent) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -56,8 +76,8 @@ public class TeleDriveNativePlugin extends Plugin {
     @PluginMethod
     public void getAppVersion(PluginCall call) {
         JSObject ret = new JSObject();
-        ret.put("versionCode", 5);
-        ret.put("versionName", "2.3");
+        ret.put("versionCode", 6);
+        ret.put("versionName", "2.4");
         call.resolve(ret);
     }
 
@@ -387,5 +407,162 @@ public class TeleDriveNativePlugin extends Plugin {
         ret.put("started", true);
         ret.put("count", uris.size());
         call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void beginDirectDownload(PluginCall call) {
+        String rawName = call.getString("fileName", "download.bin");
+        String mimeType = call.getString("mimeType", "application/octet-stream");
+        String safeName = (rawName != null ? rawName : "download.bin")
+                .replaceAll("[\\\\/:*?\"<>|]", "_")
+                .trim();
+        if (safeName.isEmpty()) safeName = "download.bin";
+        if (safeName.length() > 160) safeName = safeName.substring(0, 160);
+        if (mimeType == null || mimeType.trim().isEmpty()) {
+            mimeType = "application/octet-stream";
+        }
+
+        try {
+            DirectDownloadHandle handle = new DirectDownloadHandle();
+            handle.fileName = safeName;
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ContentResolver resolver = getContext().getContentResolver();
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+                values.put(MediaStore.Downloads.MIME_TYPE, mimeType);
+                values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/TeleDrive");
+                values.put(MediaStore.Downloads.IS_PENDING, 1);
+
+                Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (uri == null) {
+                    call.reject("Failed to create Downloads entry");
+                    return;
+                }
+                OutputStream out = resolver.openOutputStream(uri);
+                if (out == null) {
+                    resolver.delete(uri, null, null);
+                    call.reject("Failed to open Downloads output stream");
+                    return;
+                }
+                handle.mediaUri = uri;
+                handle.out = out;
+            } else {
+                File dir = new File(
+                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                        "TeleDrive"
+                );
+                if (!dir.exists()) {
+                    dir.mkdirs();
+                }
+                File outFile = new File(dir, safeName);
+                if (outFile.exists()) {
+                    String base = safeName;
+                    String ext = "";
+                    int dot = safeName.lastIndexOf('.');
+                    if (dot > 0) {
+                        base = safeName.substring(0, dot);
+                        ext = safeName.substring(dot);
+                    }
+                    outFile = new File(dir, base + "_" + System.currentTimeMillis() + ext);
+                    handle.fileName = outFile.getName();
+                }
+                handle.legacyFile = outFile;
+                handle.out = new FileOutputStream(outFile);
+            }
+
+            String downloadId = UUID.randomUUID().toString();
+            directDownloads.put(downloadId, handle);
+
+            JSObject ret = new JSObject();
+            ret.put("downloadId", downloadId);
+            call.resolve(ret);
+        } catch (Exception e) {
+            call.reject("Failed to initialize download: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void appendDirectDownloadChunk(PluginCall call) {
+        String downloadId = call.getString("downloadId", "");
+        String base64Data = call.getString("base64Data", "");
+        if (downloadId == null || downloadId.isEmpty()) {
+            call.reject("downloadId is required");
+            return;
+        }
+        DirectDownloadHandle handle = directDownloads.get(downloadId);
+        if (handle == null || handle.out == null) {
+            call.reject("Download handle not found");
+            return;
+        }
+        try {
+            if (base64Data != null && !base64Data.isEmpty()) {
+                byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
+                handle.out.write(bytes);
+            }
+            JSObject ret = new JSObject();
+            ret.put("ok", true);
+            call.resolve(ret);
+        } catch (Exception e) {
+            call.reject("Failed to write chunk: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void finishDirectDownload(PluginCall call) {
+        String downloadId = call.getString("downloadId", "");
+        boolean success = Boolean.TRUE.equals(call.getBoolean("success", true));
+        DirectDownloadHandle handle = (downloadId != null && !downloadId.isEmpty())
+                ? directDownloads.remove(downloadId)
+                : null;
+        if (handle == null) {
+            JSObject ret = new JSObject();
+            ret.put("ok", true);
+            call.resolve(ret);
+            return;
+        }
+
+        try {
+            if (handle.out != null) {
+                try {
+                    handle.out.flush();
+                } catch (Exception ignored) {
+                }
+                try {
+                    handle.out.close();
+                } catch (Exception ignored) {
+                }
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && handle.mediaUri != null) {
+                ContentResolver resolver = getContext().getContentResolver();
+                if (success) {
+                    ContentValues cv = new ContentValues();
+                    cv.put(MediaStore.Downloads.IS_PENDING, 0);
+                    resolver.update(handle.mediaUri, cv, null, null);
+                } else {
+                    resolver.delete(handle.mediaUri, null, null);
+                }
+            } else if (!success && handle.legacyFile != null && handle.legacyFile.exists()) {
+                handle.legacyFile.delete();
+            }
+
+            if (success && getActivity() != null) {
+                final String savedName = handle.fileName;
+                getActivity().runOnUiThread(() ->
+                        Toast.makeText(
+                                getContext(),
+                                "Saved to Downloads/TeleDrive/" + savedName,
+                                Toast.LENGTH_SHORT
+                        ).show()
+                );
+            }
+
+            JSObject ret = new JSObject();
+            ret.put("ok", true);
+            call.resolve(ret);
+        } catch (Exception e) {
+            call.reject("Failed to finalize download: " + e.getMessage());
+        }
     }
 }

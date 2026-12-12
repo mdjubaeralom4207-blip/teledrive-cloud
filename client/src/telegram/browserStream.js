@@ -4,6 +4,14 @@ import {
   loadGramJs,
   resolveEntityWithFallback,
 } from './browserClient';
+import {
+  nativeBeginDirectDownload,
+  nativeAppendDirectDownloadChunk,
+  nativeFinishDirectDownload,
+  nativeStartNotice,
+  nativeUpdateNotice,
+  nativeFinishNotice,
+} from '../utils/nativeBridge';
 
 const DEFAULT_CHUNK_MB = 12;
 const PART_SIZE = 512 * 1024; // 512 KB aligned MTProto part size
@@ -554,4 +562,169 @@ export async function downloadTelegramFileFallback(file, onProgress = null) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+}
+
+function uint8ToBase64(bytes) {
+  const CHUNK = 0x8000;
+  const parts = [];
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    const sub = bytes.subarray(i, Math.min(i + CHUNK, bytes.length));
+    parts.push(String.fromCharCode.apply(null, sub));
+  }
+  return btoa(parts.join(''));
+}
+
+export async function downloadTelegramFileToNative(file, onProgress = null) {
+  if (!file) return;
+  const client = await getBrowserTelegramClient();
+  if (!client) {
+    throw new Error('Telegram account is not connected. Connect Telegram in Account Settings.');
+  }
+
+  const gram = await loadGramJs();
+  const { Api, bigInt } = gram;
+  const { msg, fromCache } = await getTelegramMessageCached(client, file, false);
+  if (!msg || !msg.media) {
+    throw new Error('Media message no longer exists on Telegram');
+  }
+
+  const { downloadId } = await nativeBeginDirectDownload({
+    fileName: file.name,
+    mimeType: file.mime_type || 'application/octet-stream',
+  });
+  const noticeId = `dl_${file.id}`;
+  await nativeStartNotice({
+    jobId: noticeId,
+    title: `Downloading ${file.name}`,
+    text: 'Connecting to Telegram...',
+    progress: 0,
+  });
+
+  let success = false;
+  try {
+    if (msg.media instanceof Api.MessageMediaPhoto || (msg.media.photo && !msg.media.document)) {
+      const buf = await client.downloadMedia(msg);
+      const photoBytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf || []);
+      for (let offset = 0; offset < photoBytes.length; offset += PART_SIZE) {
+        const slice = photoBytes.subarray(offset, Math.min(offset + PART_SIZE, photoBytes.length));
+        await nativeAppendDirectDownloadChunk({
+          downloadId,
+          base64Data: uint8ToBase64(slice),
+        });
+      }
+      success = true;
+      await nativeFinishNotice({
+        jobId: noticeId,
+        title: 'Download Complete ✓',
+        text: `Saved ${file.name} to Downloads/TeleDrive`,
+      });
+      return;
+    }
+
+    let doc = msg.media.document;
+    if (!doc) {
+      throw new Error('Unsupported Telegram media type');
+    }
+
+    const totalSize = Number(doc.size?.toString?.() || doc.size || file.size || 0);
+    const docState = {
+      dcId: doc.dcId,
+      location: buildDocLocation(Api, doc),
+    };
+
+    let received = 0;
+    let lastNoticeTs = 0;
+    let useLegacyIter = false;
+    let firstPart = null;
+
+    if (totalSize > 0) {
+      try {
+        firstPart = await fetchMtprotoPart(client, gram, docState, 0);
+      } catch (firstErr) {
+        if (fromCache && isFileRefError(firstErr)) {
+          const refreshed = await getTelegramMessageCached(client, file, true);
+          if (refreshed.msg?.media?.document) {
+            doc = refreshed.msg.media.document;
+            docState.dcId = doc.dcId;
+            docState.location = buildDocLocation(Api, doc);
+            firstPart = await fetchMtprotoPart(client, gram, docState, 0);
+          } else {
+            throw firstErr;
+          }
+        } else if (firstErr?.isCdnRedirect) {
+          useLegacyIter = true;
+        } else {
+          throw firstErr;
+        }
+      }
+    }
+
+    const writeAndNotify = async (chunkBytes) => {
+      if (!chunkBytes || chunkBytes.length === 0) return;
+      const view =
+        received + chunkBytes.length > totalSize && totalSize > 0
+          ? chunkBytes.subarray(0, totalSize - received)
+          : chunkBytes;
+      if (view.length === 0) return;
+
+      await nativeAppendDirectDownloadChunk({
+        downloadId,
+        base64Data: uint8ToBase64(view),
+      });
+      received += view.length;
+      if (onProgress && totalSize > 0) {
+        onProgress(received, totalSize);
+      }
+      const nowTs = Date.now();
+      if (totalSize > 0 && nowTs - lastNoticeTs > 600) {
+        lastNoticeTs = nowTs;
+        const pct = Math.min(99, Math.round((received / totalSize) * 100));
+        await nativeUpdateNotice({
+          jobId: noticeId,
+          title: `Downloading ${file.name}`,
+          text: `${pct}% • ${(received / (1024 * 1024)).toFixed(1)} / ${(totalSize / (1024 * 1024)).toFixed(1)} MB`,
+          progress: pct,
+          indeterminate: false,
+          isPaused: false,
+        });
+      }
+    };
+
+    if (useLegacyIter) {
+      for await (const chunk of client.iterDownload({
+        file: docState.location,
+        dcId: docState.dcId,
+        offset: bigInt(0),
+        requestSize: PART_SIZE,
+        chunkSize: PART_SIZE,
+        fileSize: bigInt(totalSize),
+      })) {
+        const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk || []);
+        await writeAndNotify(bytes);
+      }
+    } else if (firstPart) {
+      await writeAndNotify(firstPart);
+      for (let offset = PART_SIZE; offset < totalSize; offset += PART_SIZE) {
+        const partBytes = await fetchMtprotoPart(client, gram, docState, offset);
+        if (!partBytes || partBytes.length === 0) break;
+        await writeAndNotify(partBytes);
+      }
+    }
+
+    success = true;
+    await nativeFinishNotice({
+      jobId: noticeId,
+      title: 'Download Complete ✓',
+      text: `Saved ${file.name} to Downloads/TeleDrive`,
+    });
+  } catch (err) {
+    await nativeFinishNotice({
+      jobId: noticeId,
+      title: 'Download Failed',
+      text: `${file.name}: ${err?.message || 'Error'}`,
+    });
+    throw err;
+  } finally {
+    await nativeFinishDirectDownload({ downloadId, success });
+  }
 }

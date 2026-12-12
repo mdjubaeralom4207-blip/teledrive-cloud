@@ -52,7 +52,12 @@ import { apiFetch } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useUpload } from '../context/UploadContext';
-import { isNativeApp, nativeStartDownload, nativeGetAppVersion } from '../utils/nativeBridge';
+import {
+  isNativeApp,
+  nativeStartDownload,
+  nativeGetAppVersion,
+  hasNativeDirectDownload,
+} from '../utils/nativeBridge';
 import {
   syncStorageChannelDirect,
   deleteTelegramMessagesDirect,
@@ -60,6 +65,7 @@ import {
 import {
   registerFilesForStreaming,
   downloadTelegramFileFallback,
+  downloadTelegramFileToNative,
 } from '../telegram/browserStream';
 import {
   getDirectStreamUrl,
@@ -1181,12 +1187,22 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
                                     setOpenMenuKey(null);
                                     if (isNativeApp()) {
                                       e.preventDefault();
-                                      nativeStartDownload({
-                                        url: `/api/download/${file.id}/${encodeURIComponent(file.name)}`,
-                                        fileName: file.name,
-                                        mimeType: file.mime_type || 'application/octet-stream',
-                                      });
-                                      showToast(`Downloading ${file.name}...`, 'info');
+                                      if (file.storage_type !== 'local') {
+                                        showToast(`Downloading ${file.name}...`, 'info');
+                                        const dlFn = hasNativeDirectDownload()
+                                          ? downloadTelegramFileToNative
+                                          : downloadTelegramFileFallback;
+                                        dlFn(file).catch((err) =>
+                                          showToast(err.message || 'Download failed', 'error')
+                                        );
+                                      } else {
+                                        nativeStartDownload({
+                                          url: `/api/download/${file.id}/${encodeURIComponent(file.name)}`,
+                                          fileName: file.name,
+                                          mimeType: file.mime_type || 'application/octet-stream',
+                                        });
+                                        showToast(`Downloading ${file.name}...`, 'info');
+                                      }
                                     } else if (file.storage_type !== 'local' && !isDirectStreamSwReady()) {
                                       e.preventDefault();
                                       showToast(`Preparing download for ${file.name}...`, 'info');
@@ -1414,11 +1430,20 @@ export default function WorkspacePage({ darkMode, setDarkMode }) {
                   if (selectedFiles.length === 0) return;
                   if (isNativeApp()) {
                     for (const f of selectedFiles) {
-                      await nativeStartDownload({
-                        url: `/api/download/${f.id}/${encodeURIComponent(f.name)}`,
-                        fileName: f.name,
-                        mimeType: f.mime_type || 'application/octet-stream',
-                      });
+                      if (f.storage_type !== 'local') {
+                        const dlFn = hasNativeDirectDownload()
+                          ? downloadTelegramFileToNative
+                          : downloadTelegramFileFallback;
+                        dlFn(f).catch((err) =>
+                          showToast(err.message || `Download failed (${f.name})`, 'error')
+                        );
+                      } else {
+                        await nativeStartDownload({
+                          url: `/api/download/${f.id}/${encodeURIComponent(f.name)}`,
+                          fileName: f.name,
+                          mimeType: f.mime_type || 'application/octet-stream',
+                        });
+                      }
                     }
                     showToast(`Downloading ${selectedFiles.length} file(s)...`, 'info');
                   } else {

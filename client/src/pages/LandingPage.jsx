@@ -184,7 +184,7 @@ export default function LandingPage() {
   const [demoLoading, setDemoLoading] = useState(false);
   const [openFaq, setOpenFaq] = useState(0);
   const [apkInfo, setApkInfo] = useState({
-    version: '2.2',
+    version: '2.4',
     downloadUrl: '/api/apk/download',
     releasesUrl: 'https://github.com/mdjubaeralom4207-blip/teledrive-cloud/releases/latest',
   });
@@ -198,7 +198,7 @@ export default function LandingPage() {
       .then((data) => {
         if (data?.downloadUrl) {
           setApkInfo({
-            version: data.version || '2.2',
+            version: data.version || '2.4',
             downloadUrl: '/api/apk/download',
             releasesUrl:
               data.releasesUrl ||
@@ -372,7 +372,7 @@ export default function LandingPage() {
                 <span className="w-2.5 h-2.5 rounded-full bg-emerald-500/80" />
               </div>
               <div className="text-[11px] font-mono text-slate-400 bg-slate-900 px-3 py-1 rounded-md border border-slate-800">
-                teledrive-cloud.onrender.com/drive
+                teledrive-cloud-ci5y.vercel.app/drive
               </div>
               <div className="w-10" />
             </div>
